@@ -3059,3 +3059,29 @@ test "mode_test_cmd passes --asan and scrub env vars" {
     assert c_scrub.args.contains("BLOOD_RT_NOCACHE=1")
     assert c_scrub.args.contains("BLOOD_RT_GUARD=1")
 }
+
+test "shrinker preserves exact failure signature and formats SECURITY.md advisory" {
+    assert check_signature_preserved_shrink()
+    assert check_advisory_format()
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("bdf-adv")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let adv_path = save_advisory(
+            temp.path(),
+            77u64,
+            "value_vs_crash:asan_heap-use-after-free",
+            "blood 0.0.26",
+            "51c4380d5",
+            "linux x86_64",
+            "blood test --engine native --asan repro-seed-77.blood",
+            "value vs. ERROR: AddressSanitizer: heap-use-after-free",
+            120u64,
+            14u64,
+        )?
+        assert adv_path == std.path.join(temp.path(), "advisory-seed-77.md")
+        let disk_md = std.sys.Fs.read_text(adv_path)?
+        assert disk_md.contains("blood 0.0.26")
+        assert disk_md.contains("value_vs_crash:asan_heap-use-after-free")
+        assert disk_md.contains("120 -> 14 lines (`repro-seed-77.blood`)")
+    }
+}

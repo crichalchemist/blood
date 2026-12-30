@@ -175,7 +175,7 @@ priv fn run_single_seed(
         return
     }
     summary.mismatched = summary.mismatched + 1u64
-    let shrunk = shrink_repro(runner, scratch, modes, src, move runs, kind, true, max_shrink)?
+    let shrunk = shrink_repro(runner, scratch, modes, src, move runs, true, max_shrink)?
     let orig_l = shrunk.original_lines
     let shrunk_l = shrunk.shrunk_lines
     let steps = shrunk.steps

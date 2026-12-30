@@ -265,7 +265,7 @@ priv fn eval_candidate(
     db: str,
     pair: [Mode],
     candidate: str,
-    target_kind: str,
+    target_sig: str,
     check_must_pass: bool,
     mut steps: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -277,7 +277,7 @@ priv fn eval_candidate(
     }
     steps = steps + 1u64
     let runs = run_all_modes(runner, workdir, db, pair, 1u64, true)?
-    slot_mismatch_kind(runs.view_of(), 0u64) == target_kind
+    slot_mismatch_signature(runs.view_of(), 0u64) == target_sig
 }
 
 priv fn shrink_pass(
@@ -286,7 +286,7 @@ priv fn shrink_pass(
     db: str,
     pair: [Mode],
     pass: ShrinkPass,
-    target_kind: str,
+    target_sig: str,
     check_must_pass: bool,
     max_steps: u64,
     max_checks: u64,
@@ -313,7 +313,7 @@ priv fn shrink_pass(
             .TopBlocks => render_blocks(lines.view_of(), spans.view_of(), cand_idx.view_of())
             .BodyStmts => render_spans(lines.view_of(), spans.view_of(), cand_idx.view_of())
         }
-        let holds = eval_candidate(runner, workdir, db, pair, cand_src, target_kind, check_must_pass, mut steps)?
+        let holds = eval_candidate(runner, workdir, db, pair, cand_src, target_sig, check_must_pass, mut steps)?
         if holds {
             best_src = cand_src
         }
@@ -337,11 +337,14 @@ priv fn shrink_repro(
     modes: [Mode],
     initial_src: str,
     move initial_runs: Vec<ModeRun>,
-    target_kind: str,
     check_must_pass: bool,
     max_steps: u64,
 ) -> ShrinkOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let orig_lines = count_lines(initial_src)
+    let target_sig = slot_mismatch_signature(initial_runs.view_of(), 0u64)
+    if target_sig.len() == 0u64 {
+        return ShrinkOutcome { source: initial_src.clone(), runs: initial_runs, original_lines: orig_lines, shrunk_lines: orig_lines, steps: 0u64 }
+    }
     let workdir = std.path.join(scratch, "shrink_pkg")
     let db = std.path.join(scratch, "shrink_db")
     std.sys.Fs.remove_tree(db)?
@@ -351,15 +354,15 @@ priv fn shrink_repro(
     let checks: u64 = 0u64
     let max_checks = if max_steps > 1_000_000u64 { 5_000_000u64 } else { max_steps * 5u64 }
     // Shrink case statements first so unused helpers/types become dead for the second pass.
-    shrink_pass(runner, workdir, db, pair, .BodyStmts, target_kind, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
-    shrink_pass(runner, workdir, db, pair, .TopBlocks, target_kind, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
+    shrink_pass(runner, workdir, db, pair, .BodyStmts, target_sig, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
+    shrink_pass(runner, workdir, db, pair, .TopBlocks, target_sig, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
     let final_runs = if best_src == initial_src {
         initial_runs
     } else {
         std.sys.Fs.remove_tree(db)?
         write_package(workdir, best_src)?
         let verified = run_all_modes(runner, workdir, db, modes, 1u64, true)?
-        if slot_mismatch_kind(verified.view_of(), 0u64) == target_kind {
+        if slot_mismatch_signature(verified.view_of(), 0u64) == target_sig {
             verified
         } else {
             best_src = initial_src.clone()
@@ -426,4 +429,53 @@ priv fn save_repro(
     }
     std.sys.write_text(json_path, std.json.encode(report))?
     (blood_path, json_path)
+}
+
+/// Formats a draft GitHub security advisory markdown report for a reproducer.
+pub fn render_advisory_md(
+    seed: u64,
+    signature: str,
+    blood_version: str,
+    commit_sha: str,
+    os_arch: str,
+    repro_cmd: str,
+    observed: str,
+    source_file: str,
+    orig_lines: u64,
+    shrunk_lines: u64,
+) -> str {
+    let out = ""
+    out.push("# Draft Security Advisory: Safe-code ownership escape (seed ${seed})\n\n")
+    out.push("> Submit privately via https://github.com/anomalyco/blood/security/advisories/new.\n\n")
+    out.push("- **Component:** `compiler/own/` (TODO: pinpoint exact pass)\n")
+    out.push("- **Blood version:** `${blood_version}`\n")
+    out.push("- **Commit SHA:** `${commit_sha}`\n")
+    out.push("- **OS / arch:** `${os_arch}`\n")
+    out.push("- **Failure signature:** `${signature}`\n")
+    out.push("- **Shrunk size:** ${orig_lines} -> ${shrunk_lines} lines (`${source_file}`)\n\n")
+    out.push("## Reproduction\n\n```sh\n${repro_cmd}\n```\n\n")
+    out.push("## Observed vs. expected\n\n- **Observed:** `${observed}`\n- **Expected:** rejected by `blood check` / `compiler/own/` (or identical safe result across modes).\n\n")
+    out.push("## Root cause & fix branch\n\n- **Pass:** TODO (`compiler/own/...`)\n- **Fix branch:** TODO (`crichalchemist/blood` topic branch)\n")
+    out
+}
+
+/// Writes `advisory-seed-<seed>.md` inside `out_dir` and returns its path.
+pub fn save_advisory(
+    out_dir: str,
+    seed: u64,
+    signature: str,
+    blood_version: str,
+    commit_sha: str,
+    os_arch: str,
+    repro_cmd: str,
+    observed: str,
+    orig_lines: u64,
+    shrunk_lines: u64,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let source_file = "repro-seed-${seed}.blood"
+    let adv_path = std.path.join(out_dir, "advisory-seed-${seed}.md")
+    let md = render_advisory_md(seed, signature, blood_version, commit_sha, os_arch, repro_cmd, observed, source_file, orig_lines, shrunk_lines)
+    std.sys.write_text(adv_path, md)?
+    adv_path
 }

@@ -335,21 +335,61 @@ priv fn check_incremental_compare_and_suite() -> bool {
     true
 }
 
+priv fn check_signature_preserved_shrink() -> bool {
+    // Deleting index 1 changes `asan_heap-use-after-free` into `asan_stack-buffer-overflow`;
+    // shrinker must keep index 1 and still remove indices 0 and 2.
+    let dd = ddmin_new(3u64)
+    let want = "value_vs_crash:asan_heap-use-after-free"
+    let steps: u64 = 0u64
+    while ddmin_next(mut dd) is .Some(cand) {
+        steps = steps + 1u64
+        let sig = if cand.contains(1u64) { want } else { "value_vs_crash:asan_stack-buffer-overflow" }
+        ddmin_record(mut dd, sig == want)
+        if steps > 32u64 { return false }
+    }
+    ddmin_result(dd) == [1u64]
+}
+
+priv fn check_advisory_format() -> bool {
+    let md = render_advisory_md(
+        77u64,
+        "value_vs_crash:asan_heap-use-after-free",
+        "blood 0.0.26",
+        "51c4380d5",
+        "linux x86_64",
+        "blood test --engine native --asan repro-seed-77.blood",
+        "value vs. ERROR: AddressSanitizer: heap-use-after-free",
+        "repro-seed-77.blood",
+        120u64,
+        14u64,
+    )
+    md.contains("blood 0.0.26")
+        && md.contains("51c4380d5")
+        && md.contains("linux x86_64")
+        && md.contains("repro-seed-77.blood")
+        && md.contains("compiler/own/")
+        && md.contains("120 -> 14 lines")
+}
+
 pub fn run_self_tests() -> SelfTestReport {
     let ok_norm = check_verdict_normalization()
     let ok_mis = check_mismatch_detection()
     let (ok_dd, dd_steps) = check_ddmin_shrink()
     let (ok_src, orig_l, shrunk_l, src_steps) = check_source_shrink_planted()
+    let ok_sig_shrink = check_signature_preserved_shrink()
+    let ok_adv = check_advisory_format()
     let ok_det = gen_single(7u64, 0u64, 0u64) == gen_single(7u64, 0u64, 0u64) && gen_single(7u64, 0u64, 0u64) != gen_single(8u64, 0u64, 0u64)
     let ok_edit = mutate_tweak_source(gen_single(7u64, 0u64, 0u64), 1u64) != gen_single(7u64, 0u64, 0u64)
     let incremental_env_ok = check_incremental_env_and_materialize()
     let incremental_compare_ok = check_incremental_compare_and_suite()
-    let all_ok = ok_norm && ok_mis && ok_dd && ok_src && ok_det && ok_edit && incremental_env_ok && incremental_compare_ok
+    let all_ok = ok_norm && ok_mis && ok_dd && ok_src && ok_sig_shrink && ok_adv && ok_det && ok_edit && incremental_env_ok && incremental_compare_ok
     let out = ""
     out.push("self-test verdict_normalization: ${if ok_norm { "ok" } else { "FAIL" }}\n")
     out.push("self-test mismatch_detection: ${if ok_mis { "ok" } else { "FAIL" }}\n")
     out.push("self-test ddmin_24_to_3: ${if ok_dd { "ok" } else { "FAIL" }} (steps=${dd_steps})\n")
     out.push("self-test source_shrink_planted: ${if ok_src { "ok" } else { "FAIL" }} (lines=${orig_l}->${shrunk_l}, steps=${src_steps})\n")
+    out.push("self-test signature_preserved_shrink: ${if ok_sig_shrink { "ok" } else { "FAIL" }}\n")
+    out.push("self-test advisory_format: ${if ok_adv { "ok" } else { "FAIL" }}\n")
     out.push("self-test generator_determinism: ${if ok_det { "ok" } else { "FAIL" }}\n")
     out.push("self-test edit_mutation: ${if ok_edit { "ok" } else { "FAIL" }}\n")
     out.push("self-test incremental_env_and_materialize: ${if incremental_env_ok { "ok" } else { "FAIL" }}\n")
