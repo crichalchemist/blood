@@ -1,0 +1,82 @@
+namespace compiler;
+
+priv fn fx_input(mode: RtMode) -> RtInput {
+    RtInput { target: "x86_64-unknown-none", arena_capacity_bytes: 0, unchecked_bounds: false, mode }
+}
+
+priv fn fx_hash(ir: str) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0..ir.len() {
+        h = ((h << 5u64) | (h >> 59u64)) ^ ir.byte(i).to_u64()
+    }
+    h
+}
+
+priv fn fx_attr_line(ir: str, group: u16) -> str {
+    let prefix = "attributes #${group} ="
+    for line in ir.split("\n") {
+        if line.starts_with(prefix) { break line.clone() }
+    } else { "" }
+}
+
+test "emit_bare_x64_rt_ir emits kernel-safe 64-bit freestanding IR and passes llvm-as" {
+    provide { std.os.Libc } {
+        let ir = fx_input(RtMode.Program).emit_bare_x64_rt_ir()?
+        assert ir.starts_with("source_filename = \"blood\"\n")
+        assert ir.contains("target triple = \"x86_64-unknown-none\"")
+        assert ir.contains("attributes #0 =")
+        let attr0 = fx_attr_line(ir, 0u16)
+        assert attr0.contains("\"noredzone\"")
+        assert attr0.contains("+soft-float")
+        assert !attr0.contains("\"probe-stack\"")
+        assert ir.contains("!\"CodeModel\"")
+        assert !ir.contains("@llvm.threadlocal.address")
+        assert !ir.contains("thread_local global")
+        assert !ir.contains("inttoptr i32")
+        assert !ir.contains("llvm.memcpy.p0.p0.i32")
+        assert !ir.contains("trunc i64")
+        assert !ir.contains("\"probe-stack\"")
+        let dir = std.os.temp_dir("/tmp", "blood-freestanding-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/rt.ll", ir)?
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "if command -v llvm-as >/dev/null 2>&1; then llvm-as -o /dev/null \"$1\"; else exit 0; fi")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, "$dir/rt.ll")
+        let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        if !(out.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("llvm-as rejected bare-x64 IR:\n${out.stderr}\n")?
+        }
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "emit_bare_x64_rt_ir rejects hosted targets and Shared mode" {
+    provide { std.os.Libc } {
+        let hosted = RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program }
+        assert try { let _ = hosted.emit_bare_x64_rt_ir()?; false } catch { BodyGap { .. } => true }
+        let shared = fx_input(RtMode.Shared)
+        assert try { let _ = shared.emit_bare_x64_rt_ir()?; false } catch { BodyGap { .. } => true }
+    }
+}
+
+test "FreestandingTlsMode PlainGlobals omits thread_local while ThreadLocal keeps it" {
+    let pages = wasm_linear_memory_page_source()
+    let threaded: str = ""
+    push_freestanding_alloc_globals(mut threaded, pages)
+    assert threaded.contains("private thread_local global i32 0, align 4")
+    let plain: str = ""
+    push_freestanding_alloc_globals(mut plain, pages, FreestandingTlsMode.PlainGlobals)
+    assert !plain.contains("thread_local")
+    assert plain.contains("private global i32 0, align 4")
+}
+
+test "existing wasm32-unknown-unknown freestanding runtime output is byte-for-byte unchanged" {
+    provide { std.os.Libc } {
+        let rt = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program }
+        let ir = rt.emit_wasm_rt_ir()?
+        assert ir.len() == 101506u64
+        assert fx_hash(ir) == 4650527644811986840u64
+    }
+}

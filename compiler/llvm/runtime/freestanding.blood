@@ -27,6 +27,12 @@ priv enum FreestandingPageZero {
     Uninitialized
 }
 
+/// TLS storage strategy for the freestanding runtime. `.ThreadLocal` is the default so wasm32
+/// output stays byte-for-byte identical; `.PlainGlobals` omits `thread_local` for single-core
+/// bare-metal boot.
+@derive(Eq, Copy)
+pub enum FreestandingTlsMode { ThreadLocal, PlainGlobals }
+
 /// Target-specific heap backing plugged into the freestanding 32-bit allocator.
 ///
 /// `grow_to_blocks` supplies the basic blocks of `define private i1 @__blood_wasm_grow_to(i64 %end64) #0`.
@@ -76,8 +82,9 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     if !target_is_freestanding(target) {
         fail BodyGap { reason: "freestanding runtime requires a freestanding target, got ${rt.target}" }
     }
-    if !(target_ptr_width(target) is PtrWidth.B32) {
-        fail BodyGap { reason: "freestanding 32-bit runtime requires a 32-bit target, got ${rt.target}" }
+    let bare_x64 = target is LlvmTarget.X86_64None
+    if !(target_ptr_width(target) is PtrWidth.B32 || bare_x64) {
+        fail BodyGap { reason: "freestanding runtime requires a 32-bit target or x86_64-unknown-none, got ${rt.target}" }
     }
     let triple = target_profile(target).triple()
     if !(target_from_name_or_triple(rt.target.trim()) is .Some(parsed)
@@ -95,6 +102,9 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
         if label.len() == 0 || insts.len() == 0 {
             fail BodyGap { reason: "freestanding page source grow_to block must have a non-empty label and body" }
         }
+    }
+    if bare_x64 {
+        return bare_x64_freestanding_ir(rt, target, pages)
     }
     let frame: FreestandingExportFrame = match rt.mode {
         RtMode.Library | RtMode.HostExport => FreestandingExportFrame.Tracked
@@ -176,7 +186,7 @@ priv fn ensure_freestanding_alloc_intrinsics(mut out: str, pages: FreestandingPa
 }
 
 priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64, frame: FreestandingExportFrame, host_exports: FreestandingHostExports, pages: FreestandingPageSource) {
-    push_freestanding_alloc_globals(mut out, pages, rt_tls_model(mode, target))
+    push_freestanding_alloc_globals(mut out, pages, FreestandingTlsMode.ThreadLocal, rt_tls_model(mode, target))
     out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
     if host_exports is FreestandingHostExports.Anchored {
         out.push("@llvm.used = appending global [3 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @__blood_last_trap_ptr], section \"llvm.metadata\"\n\n")
@@ -225,7 +235,7 @@ priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode
 
 /// Emit the freestanding bump/segregated-fit allocator globals and private `errno` slot using `tls`
 /// (from [[rt_tls_model]]; defaults to `"thread_local"` for the `wasm32-wasip1`-only fallback).
-priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSource, tls: str = "thread_local") {
+priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSource, tls_mode: FreestandingTlsMode = .ThreadLocal, tls: str = "thread_local") {
     out.push(pages.global_decls)
     out.push("@__blood_wasm_start = private global i32 0, align 4\n")
     out.push("@__blood_wasm_bump = private global i32 0, align 4\n")
@@ -233,7 +243,11 @@ priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSou
     out.push("@__blood_wasm_bins = private global [400 x i32] zeroinitializer, align 4\n")
     out.push("@__blood_wasm_sl_bmap = private global [25 x i32] zeroinitializer, align 4\n")
     out.push("@__blood_wasm_fl_bmap = private global i32 0, align 4\n")
-    out.push("@__blood_wasm_errno = private ${tls} global i32 0, align 4\n")
+    if tls_mode is FreestandingTlsMode.PlainGlobals {
+        out.push("@__blood_wasm_errno = private global i32 0, align 4\n")
+    } else {
+        out.push("@__blood_wasm_errno = private ${tls} global i32 0, align 4\n")
+    }
 }
 
 /// Boundary-tag TLSF helpers with 8-byte live headers, `MIN_BLOCK = 16`, and 16-byte-aligned user

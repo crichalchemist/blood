@@ -1,0 +1,321 @@
+/// Bare-metal x86-64 (`x86_64-unknown-none`) freestanding runtime emitter.
+///
+/// Emits 64-bit-pointer, zero-import, single-core runtime IR: bump allocator over the caller's
+/// static boot pool (`@__blood_bare_heap_start`..`@__blood_bare_heap_end`), traps, errno slot,
+/// 64-bit libc primitives, and kernel attributes (no red zone, soft-float, CodeModel kernel).
+namespace compiler;
+
+/// Freestanding bare-x64 runtime emission seam for `RtInput`.
+pub trait BareX64RtEmit {
+    fn emit_bare_x64_rt_ir(rt: Self) -> str fails { BodyGap }
+}
+
+impl BareX64RtEmit for RtInput {
+    fn emit_bare_x64_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+        freestanding_rt_ir(rt, LlvmTarget.X86_64None, bare_x64_page_source())?
+    }
+}
+
+/// Strict zero-heap boot pool: grows nowhere; allocator traps when the static pool is exhausted.
+fn bare_x64_page_source() -> FreestandingPageSource {
+    FreestandingPageSource {
+        intrinsics: [],
+        global_decls: "@__blood_bare_heap_start = external global i8, align 8\n@__blood_bare_heap_end = external global i8, align 8\n",
+        heap_base_sym: "@__blood_bare_heap_start",
+        grow_to_blocks: [("entry", ["ret i1 false"])],
+        fresh_pages: FreestandingPageZero.Uninitialized,
+    }
+}
+
+fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingPageSource) -> str {
+    let triple = target_profile(target).triple()
+    let link = rt_visibility(rt.mode)
+    let out = str_cap_seed(24000u64, "source_filename = \"blood\"\n; Freestanding ${triple} runtime\n")
+    push_target_header(mut out, target, triple)
+    out.push("\n")
+    out.push(pages.global_decls)
+    out.push("@__blood_last_trap = internal global { i32, i32, ptr, i32 } zeroinitializer, align 8\n")
+    out.push("@__blood_wasm_bump = internal global i64 0, align 8\n")
+    out.push("@__blood_wasm_errno = private global i32 0, align 4\n")
+    out.push("declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)\n")
+    out.push("declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n")
+    out.push("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n")
+    out.push("declare void @llvm.trap() cold noreturn nounwind\n\n")
+    out.push("define internal i1 @__blood_wasm_grow_to(i64 %end64) #0 {\n")
+    for (label, insts) in pages.grow_to_blocks {
+        out.push("${label}:\n")
+        for inst in insts { out.push("  ${inst}\n") }
+    }
+    out.push("}\n\n")
+    push_ir_fn(mut out, "define internal noalias ptr @__blood_bare_alloc(i64 %size, i64 %align) #0", [
+        ("entry", [
+            "%size0 = icmp eq i64 %size, 0",
+            "%sz = select i1 %size0, i64 1, i64 %size",
+            "%extra = add i64 %sz, 16",
+            "%ovf = icmp ult i64 %extra, %sz",
+            "br i1 %ovf, label %fail, label %align_sel",
+        ]),
+        ("align_sel", [
+            "%al_ok = icmp uge i64 %align, 16",
+            "%al = select i1 %al_ok, i64 %align, i64 16",
+            "%start_p = ptrtoint ptr @__blood_bare_heap_start to i64",
+            "%end_p = ptrtoint ptr @__blood_bare_heap_end to i64",
+            "%cur = load i64, ptr @__blood_wasm_bump, align 8",
+            "%has_cur = icmp ne i64 %cur, 0",
+            "%base = select i1 %has_cur, i64 %cur, i64 %start_p",
+            "%am1 = sub i64 %al, 1",
+            "%aligned = add i64 %base, %am1",
+            "%mask = xor i64 %am1, -1",
+            "%blk = and i64 %aligned, %mask",
+            "%next = add i64 %blk, %extra",
+            "%wrap = icmp ult i64 %next, %blk",
+            "br i1 %wrap, label %fail, label %check",
+        ]),
+        ("check", [
+            "%fits = icmp ule i64 %next, %end_p",
+            "br i1 %fits, label %ok, label %grow",
+        ]),
+        ("grow", [
+            "%did = call i1 @__blood_wasm_grow_to(i64 %next)",
+            "br i1 %did, label %ok, label %fail",
+        ]),
+        ("ok", [
+            "store i64 %next, ptr @__blood_wasm_bump, align 8",
+            "%hdr = inttoptr i64 %blk to ptr",
+            "store i64 %sz, ptr %hdr, align 8",
+            "%user = add i64 %blk, 16",
+            "%p = inttoptr i64 %user to ptr",
+            "ret ptr %p",
+        ]),
+        ("fail", [
+            "call void @llvm.trap()",
+            "unreachable",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @blood_alloc(i64 %size, i64 %align) #0", [
+        ("entry", [
+            "%p = call ptr @__blood_bare_alloc(i64 %size, i64 %align)",
+            "ret ptr %p",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @blood_free(ptr %p, i64 %size) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @__blood_last_trap_ptr() #0", [
+        ("entry", ["ret ptr @__blood_last_trap"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @malloc(i64 %size) #0", [
+        ("entry", [
+            "%p = call ptr @__blood_bare_alloc(i64 %size, i64 16)",
+            "ret ptr %p",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @free(ptr %p) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @posix_memalign(ptr %out, i64 %align, i64 %size) #0", [
+        ("entry", [
+            "%p = call ptr @__blood_bare_alloc(i64 %size, i64 %align)",
+            "store ptr %p, ptr %out, align 8",
+            "ret i32 0",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @calloc(i64 %count, i64 %size) #0", [
+        ("entry", [
+            "%total = mul i64 %count, %size",
+            "%p = call ptr @__blood_bare_alloc(i64 %total, i64 16)",
+            "call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %total, i1 false)",
+            "ret ptr %p",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @realloc(ptr %p, i64 %bytes) #0", [
+        ("entry", [
+            "%isnull = icmp eq ptr %p, null",
+            "br i1 %isnull, label %fresh, label %copy",
+        ]),
+        ("fresh", [
+            "%np0 = call ptr @__blood_bare_alloc(i64 %bytes, i64 16)",
+            "ret ptr %np0",
+        ]),
+        ("copy", [
+            "%hdrp = getelementptr inbounds i8, ptr %p, i64 -16",
+            "%old = load i64, ptr %hdrp, align 8",
+            "%np = call ptr @__blood_bare_alloc(i64 %bytes, i64 16)",
+            "%less = icmp ult i64 %old, %bytes",
+            "%copy_n = select i1 %less, i64 %old, i64 %bytes",
+            "call void @llvm.memcpy.p0.p0.i64(ptr %np, ptr %p, i64 %copy_n, i1 false)",
+            "ret ptr %np",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @memcpy(ptr %dst, ptr %src, i64 %n) #0", [
+        ("entry", [
+            "call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)",
+            "ret ptr %dst",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @memmove(ptr %dst, ptr %src, i64 %n) #0", [
+        ("entry", [
+            "call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)",
+            "ret ptr %dst",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @memset(ptr %dst, i32 %c, i64 %n) #0", [
+        ("entry", [
+            "%byte = trunc i32 %c to i8",
+            "call void @llvm.memset.p0.i64(ptr %dst, i8 %byte, i64 %n, i1 false)",
+            "ret ptr %dst",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i64 @strlen(ptr %s) #0", [
+        ("entry", ["br label %loop"]),
+        ("loop", [
+            "%i = phi i64 [ 0, %entry ], [ %next, %cont ]",
+            "%p = getelementptr inbounds i8, ptr %s, i64 %i",
+            "%c = load i8, ptr %p, align 1",
+            "%z = icmp eq i8 %c, 0",
+            "br i1 %z, label %done, label %cont",
+        ]),
+        ("cont", [
+            "%next = add i64 %i, 1",
+            "br label %loop",
+        ]),
+        ("done", ["ret i64 %i"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @memcmp(ptr %a, ptr %b, i64 %n) #0", [
+        ("entry", ["br label %loop"]),
+        ("loop", [
+            "%i = phi i64 [ 0, %entry ], [ %next, %cont ]",
+            "%done = icmp uge i64 %i, %n",
+            "br i1 %done, label %eq, label %body",
+        ]),
+        ("body", [
+            "%pa = getelementptr inbounds i8, ptr %a, i64 %i",
+            "%pb = getelementptr inbounds i8, ptr %b, i64 %i",
+            "%ca = load i8, ptr %pa, align 1",
+            "%cb = load i8, ptr %pb, align 1",
+            "%diff = icmp ne i8 %ca, %cb",
+            "br i1 %diff, label %ne, label %cont",
+        ]),
+        ("cont", [
+            "%next = add i64 %i, 1",
+            "br label %loop",
+        ]),
+        ("ne", [
+            "%a32 = zext i8 %ca to i32",
+            "%b32 = zext i8 %cb to i32",
+            "%res = sub i32 %a32, %b32",
+            "ret i32 %res",
+        ]),
+        ("eq", ["ret i32 0"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @memchr(ptr %s, i32 %c, i64 %n) #0", [
+        ("entry", [
+            "%want = trunc i32 %c to i8",
+            "br label %loop",
+        ]),
+        ("loop", [
+            "%i = phi i64 [ 0, %entry ], [ %next, %cont ]",
+            "%done = icmp uge i64 %i, %n",
+            "br i1 %done, label %none, label %body",
+        ]),
+        ("body", [
+            "%p = getelementptr inbounds i8, ptr %s, i64 %i",
+            "%v = load i8, ptr %p, align 1",
+            "%hit = icmp eq i8 %v, %want",
+            "br i1 %hit, label %found, label %cont",
+        ]),
+        ("cont", [
+            "%next = add i64 %i, 1",
+            "br label %loop",
+        ]),
+        ("found", ["ret ptr %p"]),
+        ("none", ["ret ptr null"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @strcmp(ptr %a, ptr %b) #0", [
+        ("entry", ["br label %loop"]),
+        ("loop", [
+            "%i = phi i64 [ 0, %entry ], [ %next, %cont ]",
+            "%pa = getelementptr inbounds i8, ptr %a, i64 %i",
+            "%pb = getelementptr inbounds i8, ptr %b, i64 %i",
+            "%ca = load i8, ptr %pa, align 1",
+            "%cb = load i8, ptr %pb, align 1",
+            "%diff = icmp ne i8 %ca, %cb",
+            "br i1 %diff, label %ne, label %same",
+        ]),
+        ("same", [
+            "%z = icmp eq i8 %ca, 0",
+            "br i1 %z, label %eq, label %cont",
+        ]),
+        ("cont", [
+            "%next = add i64 %i, 1",
+            "br label %loop",
+        ]),
+        ("ne", [
+            "%a32 = zext i8 %ca to i32",
+            "%b32 = zext i8 %cb to i32",
+            "%res = sub i32 %a32, %b32",
+            "ret i32 %res",
+        ]),
+        ("eq", ["ret i32 0"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i128 @__multi3(i128 %a, i128 %b) #0", [
+        ("entry", [
+            "%r = mul i128 %a, %b",
+            "ret i128 %r",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @__errno_location() #0", [
+        ("entry", ["ret ptr @__blood_wasm_errno"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @getenv(ptr %name) #0", [
+        ("entry", ["ret ptr null"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @printf(ptr %fmt, ...) #0", [
+        ("entry", ["ret i32 0"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @dprintf(i32 %fd, ptr %fmt, ...) #0", [
+        ("entry", ["ret i32 0"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @_exit(i32 %code) noreturn #1", [
+        ("entry", [
+            "call void @llvm.trap()",
+            "unreachable",
+        ]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @_longjmp(ptr %env, i32 %val) noreturn #1", [
+        ("entry", [
+            "call void @llvm.trap()",
+            "unreachable",
+        ]),
+    ])
+    out.push("\n")
+    push_bare_x64_module_flags(mut out, target)
+    out.push("\n${unit_attrs_for(UnitUnwind.None, target, TargetCpuAttrs {})}")
+    out
+}
