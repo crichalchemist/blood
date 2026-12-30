@@ -638,6 +638,10 @@ priv fn x64_reserve(mut a: X64Asm, padded: u64) {
 /// SysV64 needs no shadow space.
 priv fn prologue_sysv(mut a: X64Asm, frame: u64) { x64_prologue(mut a, frame, .SysVFrame) }
 
+/// Kernel frame prologue: reserve the whole frame before any spill, so no write uses the SysV
+/// red zone below `RSP` (required for ring-0 interrupt safety).
+priv fn prologue_kernel(mut a: X64Asm, frame: u64) { x64_prologue(mut a, frame, .SysVFrame) }
+
 /// The matching SysV64 epilogue.
 priv fn epilogue_sysv(mut a: X64Asm) {
     mov_rr(mut a, Reg64.Rsp, Reg64.Rbp)

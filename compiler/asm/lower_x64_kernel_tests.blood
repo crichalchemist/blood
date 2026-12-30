@@ -1,0 +1,169 @@
+/// Kernel frame lowering tests: no-red-zone GPR-only x86-64 SysV64 objects via obj_elf64.
+namespace compiler
+
+priv fn kf_inst(move op: BirOp) -> BirInst {
+    BirInst { ownership: Option<OwnershipOp>.None, origin: Option<u32>.None, op, body_start: 0, body_len: 0 }
+}
+
+priv fn kf_block(id: u32, move insts: Vec<BirInst>, move term: BirTerminator) -> BirBlock {
+    BirBlock { id, label: "", insts, term, loop_origin: Option<u32>.None }
+}
+
+priv fn kf_const(dst: u32, s: BirScalar, bits: u64) -> BirInst {
+    kf_inst(BirOp.Const { dst, value: BirLiteral.Scalar { scalar: s, bits } })
+}
+
+priv fn kf_load(dst: u32, slot: u32) -> BirInst {
+    kf_inst(BirOp.LoadPlace { dst, place: BirPlace { root: slot, projections: [] } })
+}
+
+priv fn kf_store(slot: u32, src: u32) -> BirInst {
+    kf_inst(BirOp.StorePlace { place: BirPlace { root: slot, projections: [] }, src })
+}
+
+priv fn kf_call(dst: u32, callee: u32, arg: u32) -> BirInst {
+    kf_inst(BirOp.Call { dst, callee, args: [BirCallArg.ByValue { reg: arg, convention: ParamConvention.Read }] })
+}
+
+priv fn kf_slot(id: u32, move name: str, ty: u32, kind: BirSlotKind) -> BirSlot {
+    BirSlot { id, name, ty, kind }
+}
+
+priv fn kf_fn(def: u32, move export: Option<str>, move params: Vec<BirParam>, return_type: u32, move slots: Vec<BirSlot>, move reg_types: Vec<u32>, move blocks: Vec<BirBlock>) -> BirFunction {
+    BirFunction {
+        def, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None,
+        params, return_type, slots, reg_types, blocks, uses_arena: false,
+        fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [], export_name: export,
+    }
+}
+
+priv fn kf_wire(move m: BirModule) -> BirWire {
+    for i in 0..m.functions.len() {
+        let def = m.functions[i].def
+        let .Some(label) = m.functions[i].function.export_name else { continue }
+        let name = label.clone()
+        m.functions[i].function.export_name = .None
+        m.names.push(BirName { def, name })
+    }
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
+}
+
+/// Type 0 unit, type 1 u64, type 2 bool.
+priv fn kf_base() -> BirModule {
+    let m = empty_module()
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.Bool)
+    m
+}
+
+/// A GPR-only kernel entry with a local stack slot and one external call relocation.
+priv fn kf_entry_wire() -> BirWire {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 7),
+        kf_store(0, 0),
+        kf_load(1, 0),
+        kf_call(2, 99, 1),
+    ], BirTerminator.Return { value: 2, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [kf_slot(0, "seed", 1, BirSlotKind.Local)], [1, 1, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    kf_wire(move m)
+}
+
+/// A float-typed kernel entry: kernel frame mode must refuse it rather than emit SSE.
+priv fn kf_float_wire() -> BirWire {
+    let m = kf_base()
+    let f64_ty: u32 = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.F64 })
+    let b0 = kf_block(0, [kf_const(0, BirScalar.F64, 0x3FF0_0000_0000_0000)], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_float"), [], f64_ty, [], [f64_ty], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    kf_wire(move m)
+}
+
+/// Detect a negative displacement addressed through `RSP` (the SysV red zone).
+priv fn kf_has_negative_rsp(code: [u8]) -> bool {
+    let i = 0u64
+    while i + 2 < code.len {
+        let modrm = code[i]
+        if ((modrm & 0xC7u8) == 0x44u8 || (modrm & 0xC7u8) == 0x84u8) && code[i + 1] == 0x24u8 {
+            let disp8 = code[i + 2]
+            if (disp8 & 0x80u8) != 0u8 { return true }
+            if (modrm & 0xC7u8) == 0x84u8 && i + 6 <= code.len {
+                let high = code[i + 5]
+                if (high & 0x80u8) != 0u8 { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Detect any legacy SSE/XMM opcode shape in the emitted instruction bytes.
+priv fn kf_has_sse(code: [u8]) -> bool {
+    let i = 0u64
+    while i + 1 < code.len {
+        if (code[i] == 0xF2u8 || code[i] == 0xF3u8 || code[i] == 0x66u8) && code[i + 1] == 0x0Fu8 { return true }
+        if code[i] == 0x0Fu8 {
+            let op = code[i + 1]
+            if op == 0x10u8 || op == 0x11u8 || op == 0x28u8 || op == 0x29u8 || op == 0x2Au8 || op == 0x2Cu8
+                || op == 0x2Eu8 || op == 0x58u8 || op == 0x5Cu8 || op == 0x6Eu8 || op == 0x6Fu8 || op == 0x7Eu8 || op == 0x7Fu8 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+test "BareNoRedZone refuses floating kernel modules before emitting SSE" {
+    let wire = kf_float_wire()
+    let result = try lower_kernel_x64(wire.module, [0u32], [], .BareNoRedZone)
+    let .Err(gap) = result else { assert false; return }
+    assert gap is .Op(.FloatBinary)
+}
+
+test "BareNoRedZone reserves the frame before spills and emits no SSE" {
+    let wire = kf_entry_wire()
+    let img = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .BareNoRedZone)?
+    assert img.target is .X86_64
+    let code: [u8] = img.text.view_of()
+    // SysV64 no-red-zone prologue: push rbp; mov rbp, rsp; sub rsp, frame.
+    assert code[0..4].eq(b"\x55\x48\x89\xe5")
+    assert code[4] == 0x48u8 && (code[5] == 0x83u8 || code[5] == 0x81u8) && code[6] == 0xECu8
+    // The scanner finds a negative RSP store in a synthetic red-zone sequence...
+    assert kf_has_negative_rsp(b"\x48\x89\x44\x24\xf8")
+    // ...but the lowered kernel function never writes below RSP and uses no XMM register.
+    assert !kf_has_negative_rsp(code)
+    assert !kf_has_sse(code)
+    assert img.symbols.len() == 1u64 && img.symbols[0].name == "kernel_entry"
+}
+
+test "BareNoRedZone object round-trips through obj_elf64 as ET_REL with its relocation" {
+    let wire = kf_entry_wire()
+    let img = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .BareNoRedZone)?
+    let text_len = img.text.len()
+    let obj = elf64_object(img)?
+    let parsed = match binfmt.parse_elf64(obj) {
+        Option.Some(file) => file,
+        Option.None => { assert false; return }
+    }
+    assert parsed.ehdr.e_type == binfmt.ET_REL
+    assert parsed.ehdr.e_machine == binfmt.EM_X86_64
+    let text_at = binfmt.find_section(obj, parsed, ".text") ?? 999u64
+    assert text_at != 999u64
+    let text: [u8] = binfmt.section_bytes(obj, parsed, text_at) ?? b""
+    assert text.len == text_len
+    let rela_at = binfmt.find_section(obj, parsed, ".rela.text") ?? 999u64
+    assert rela_at != 999u64
+    let rela: [u8] = binfmt.section_bytes(obj, parsed, rela_at) ?? b""
+    assert rela.len >= 24u64
+}
+
+test "Hosted mode stays byte-identical for GPR-only modules" {
+    let wire = kf_entry_wire()
+    let hosted = lower_kernel_x64(wire.module.clone(), [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .Hosted)?
+    let bare = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .BareNoRedZone)?
+    assert hosted.text.view_of().eq(bare.text.view_of())
+}

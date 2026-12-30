@@ -486,8 +486,12 @@ fn NativeCode.callee_from_src(mut c: NativeCode, b: NativeBody, loc: NativeSlotL
 }
 
 fn NativeCode.prologue(mut c: NativeCode, b: NativeBody, sig: NativeSig) {
-    if c.x86() { prologue_sysv(mut c.x, b.frame.bytes) }
-    else {
+    if c.x86() {
+        match c.kernel_frame {
+            .Hosted => prologue_sysv(mut c.x, b.frame.bytes),
+            .BareNoRedZone => prologue_kernel(mut c.x, b.frame.bytes),
+        }
+    } else {
         stp_pre(mut c.a, .X29, .X30, .Sp, -16)
         mov_reg(mut c.a, .X29, .Sp)
         c.reserve(b.frame.bytes)

@@ -99,6 +99,7 @@ struct NativeCold { label: Label, origin: Option<u32>, priv site_idx: u32, trap:
 
 struct NativeCode {
     memo: AbiMemo
+    kernel_frame: KernelFrameMode = .Hosted
     trap: Label = native_unbound()
     bi: u64 = 0
     ii: u64 = 0

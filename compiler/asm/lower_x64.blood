@@ -102,13 +102,41 @@ priv fn x64_symbol(m: BirModule, move supplied: Option<str>, def: u32) -> str {
 
 pub const X64_C_IMPORT: str = "C:"
 
+/// Frame policy for x86-64 lowering: hosted SysV frames, or bare-metal kernel frames that use
+/// a full no-red-zone prologue and refuse floating/vector types so no SSE/XMM register is used.
+@derive(Eq, Copy)
+pub enum KernelFrameMode { Hosted, BareNoRedZone }
+
 pub fn lower_dev_x64(move m: BirModule, def: u32, move syms: Vec<AsmSymbol>, move program: NativeProgram, on: LlvmTarget) -> ObjImage fails { NativeGap } {
     x64_lower(move m, [def], move syms, .Some(program), on)?
 }
 
+/// Lower definitions to an x86-64 SysV64 object under `mode`; kernel mode is GPR-only.
+priv fn lower_kernel_x64(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, mode: KernelFrameMode) -> ObjImage fails { NativeGap } {
+    if mode is .BareNoRedZone { x64_require_gpr_only(m)? }
+    x64_lower_mode(move m, defs, move syms, .None, .X86_64Linux, mode)?
+}
+
+/// Refuse floating and SIMD types for GPR-only kernel lowering before any code is emitted.
+priv fn x64_require_gpr_only(m: BirModule) fails { NativeGap } {
+    for ty in m.types {
+        match ty {
+            .Scalar { scalar: .F16 } => fail NativeGap.Op(NativeOpGap.FloatBinary),
+            .Scalar { scalar: .F32 } => fail NativeGap.Op(NativeOpGap.FloatBinary),
+            .Scalar { scalar: .F64 } => fail NativeGap.Op(NativeOpGap.FloatBinary),
+            .Simd { .. } => fail NativeGap.Inst(NativeInstGap.LaneOp),
+            _ => (),
+        }
+    }
+}
+
 priv fn x64_lower(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget) -> ObjImage fails { NativeGap } {
+    x64_lower_mode(move m, defs, move syms, program, on, .Hosted)?
+}
+
+priv fn x64_lower_mode(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget, mode: KernelFrameMode) -> ObjImage fails { NativeGap } {
     if !(on is .X86_64Linux) { fail NativeGap.Target(.LinuxX64Only) }
-    native_image(m, defs, syms, on, program)?
+    native_image_mode(m, defs, syms, on, program, mode)?
 }
 
 priv fn x64_count_bits(mut a: X64Asm, bits: i32, op: BirUnaryOp) {
