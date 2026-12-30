@@ -624,3 +624,32 @@ test "clang lowers pre-v4 target-cpu with synthesized +evex512 for 512-bit AVX-5
         }
     }
 }
+
+test "bare-x64 emits noredzone, soft-float, no probe-stack, zero SIMD, and CodeModel kernel" {
+    let bare = LlvmTarget.X86_64None
+    assert unit_stack_probe_attrs(bare) == ""
+    let attrs0 = unit_attrs_for(UnitUnwind.None, bare, TargetCpuAttrs {})
+    assert attrs0.starts_with("attributes #0 = {")
+    assert attrs0.contains("\"noredzone\"")
+    assert !attrs0.contains("\"probe-stack\"")
+    assert attrs0.contains("\"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float\"")
+    let fl: Vec<str> = ["-march=native", "-mavx512bw"]
+    assert simd_isa_for(bare, fl.view_of()) == SimdIsa.Generic
+    let v4 = TargetCpuAttrs { cpu: "x86-64-v4", features: "" }
+    assert x86_cpu_has_mask_allowed(bare, v4, SimdIsa.X86Avx512Bw) == 0u16
+    assert x86_target_feature_effective(bare, v4, SimdIsa.X86Avx2, TARGET_FEATURE_ALL_MASK) == 0u16
+    assert !target_has_avx512f(bare, v4, 64u64)
+    let md: str = ""
+    push_bare_x64_module_flags(mut md, bare)
+    assert md.contains("!llvm.module.flags = !{!90400}")
+    assert md.contains("!90400 = !{i32 1, !\"CodeModel\", i32 3}")
+    let linux_md: str = ""
+    push_bare_x64_module_flags(mut linux_md, LlvmTarget.X86_64Linux)
+    assert linux_md == ""
+    // Hosted targets stay byte-for-byte unchanged.
+    assert unit_stack_probe_attrs(LlvmTarget.X86_64Linux).contains("\"probe-stack\"=\"inline-asm\"")
+    assert unit_stack_probe_attrs(LlvmTarget.Aarch64MacOs).contains("\"stack-probe-size\"=\"16384\"")
+    assert unit_stack_probe_attrs(LlvmTarget.Wasm32Unknown) == ""
+    assert unit_attrs_for(UnitUnwind.None, LlvmTarget.Wasm32Unknown, TargetCpuAttrs {}) == unit_attrs(UnitUnwind.None)
+    assert unit_attrs_for(UnitUnwind.None, LlvmTarget.X86_64Linux, TargetCpuAttrs {}) == "attributes #0 = { nounwind \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\" \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" }\nattributes #1 = { cold noreturn nounwind }\n"
+}

@@ -1309,6 +1309,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     out.push("\n")
     out.push(body)
     out.push(main_ir)
+    push_bare_x64_module_flags(mut out, target)
     out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))
     UnitEmission { ir: out, meta }
 }

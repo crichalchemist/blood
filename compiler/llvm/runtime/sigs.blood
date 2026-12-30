@@ -340,7 +340,8 @@ priv const STACK_PROBE_APPLE_ARM64_ATTRS: str = " \"probe-stack\"=\"inline-asm\"
 ///   16-byte SP rounding on non-entry `alloca`s under `inline-asm` probing. Upstream non-Windows
 ///   AArch64 inline probing requires LLVM 18+.
 pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
-    if target_is_wasm(target) { "" }
+    if target is LlvmTarget.X86_64None { "" }
+    else if target_is_wasm(target) { "" }
     else if target_is_coff(target) { STACK_PROBE_WIN_ATTRS }
     else if target_is_apple_arm64(target) { STACK_PROBE_APPLE_ARM64_ATTRS }
     else { STACK_PROBE_NATIVE_ATTRS }
@@ -350,10 +351,29 @@ pub fn unit_stack_probe_attrs(target: LlvmTarget) -> str {
 /// `"target-features"` appended to `attributes #0`.
 /// Preserves `unit_attrs(u)` byte-for-byte when both fragments are empty (WebAssembly with empty `attrs`).
 pub fn unit_attrs_for(u: UnitUnwind, target: LlvmTarget, attrs: TargetCpuAttrs) -> str {
+    if target is LlvmTarget.X86_64None {
+        return format_unit_attrs(u, BARE_X64_KERNEL_ATTRS)
+    }
     let probe = unit_stack_probe_attrs(target)
     let suffix = target_cpu_attr_suffix(attrs)
     if probe == "" && suffix == "" { return unit_attrs(u) }
     format_unit_attrs(u, "${probe}${suffix}")
+}
+
+/// Kernel attributes for `x86_64-unknown-none`: no red zone (interrupts use the same stack),
+/// x87/MMX/SSE/AVX disabled so the compiler stays in general-purpose registers, and soft-float.
+pub const BARE_X64_KERNEL_ATTRS: str = " \"noredzone\" \"target-features\"=\"-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float\""
+
+/// Metadata node ID for the bare-x64 `CodeModel` module flag (clear of ELF PIE 90300+).
+pub const BARE_X64_CODEMODEL_MD_ID: u64 = 90400u64
+pub const BARE_X64_CODEMODEL_PAYLOAD: str = "!{i32 1, !\"CodeModel\", i32 3}"
+
+/// Append the kernel code-model module flag for `x86_64-unknown-none` standalone modules.
+pub fn push_bare_x64_module_flags(mut out: str, target: LlvmTarget) {
+    if !(target is LlvmTarget.X86_64None) { return }
+    if !out.ends_with("\n") { out.push("\n") }
+    out.push("!llvm.module.flags = !{!${BARE_X64_CODEMODEL_MD_ID}}\n")
+    out.push("!${BARE_X64_CODEMODEL_MD_ID} = ${BARE_X64_CODEMODEL_PAYLOAD}\n")
 }
 
 /// Target-specific `setjmp` / `longjmp` ABI facts (single source of truth):

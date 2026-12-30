@@ -492,6 +492,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         }
         push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
         push_elf_pie_module_flags(mut out, target, mode)
+        push_bare_x64_module_flags(mut out, target)
         out.push("\n${unit_attrs_for(unit_unwind_for(target, rt.apple_objc, mode), target, rt.target_attrs)}")
     }
     out
