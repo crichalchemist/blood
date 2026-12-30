@@ -10,7 +10,8 @@ priv const FZ_COUNTER_C: str = "#include <stdatomic.h>\n#include <stdint.h>\nsta
 
 priv const FZ_PACKAGE_BLOOD: str = "Package {\n    name: \"app\"\n    src: \"src\"\n    ffi: Ffi {\n        symbols: [\"fz_*\"]\n        common: Link { c_sources: [\"counter.c\"] }\n    }\n}\n"
 
-priv const FZ_POISONED_SENTINEL: str = "0xDEAD_BEEFu64"
+priv const FZ_RETIRED_SENTINEL: str = "0xDEAD_BEE1u64"
+priv const FZ_POISONED_SENTINEL: str = "0xDEAD_BEE2u64"
 
 pub struct UnwindFixture {
     pub blood_src: str,
@@ -53,6 +54,7 @@ pub fn classify_unwind_result(timed_out: bool, is_signal: bool, code: i32, stder
         return "LOCK_DEADLOCK"
     }
     let has_asan_err = stderr.contains("ERROR: AddressSanitizer: ")
+        || stderr.contains("AddressSanitizer:DEADLYSIGNAL")
         || (stderr.contains("AddressSanitizer: ") && !stderr.contains("LeakSanitizer:"))
     if has_asan_err {
         let tag = extract_crash_tag(stderr)
@@ -72,8 +74,11 @@ pub fn classify_unwind_result(timed_out: bool, is_signal: bool, code: i32, stder
     if stdout.contains("UAF") || code == 42i32 {
         return "UAF_AFTER_UNWIND"
     }
-    if stdout.contains("LEAK:") || code == 41i32 || stderr.contains("ERROR: LeakSanitizer:") {
+    if stdout.contains("LEAK:") || code == 41i32 {
         return "DEFER_SKIPPED_LEAK"
+    }
+    if stderr.contains("ERROR: LeakSanitizer:") {
+        return "ASAN_UBSAN:lsan"
     }
     if is_signal || code != 0i32 {
         return "CRASH_AFTER_UNWIND"
@@ -223,7 +228,7 @@ pub fn gen_export_unwind_fixture(seed: u64) -> UnwindFixture {
         b.push("            fz_checksum(buf.view_of(), label)\n")
         b.push("        })\n")
         b.push("    })\n")
-        b.push("    out ?? ${FZ_POISONED_SENTINEL}\n")
+        b.push("    out ?? ${FZ_RETIRED_SENTINEL}\n")
         b.push("}\n\n")
         b.push("@export(\"fz_mutex_step\")\n")
         b.push("pub fn fz_mutex_step(mh: u64, mode: u64) -> u64 {\n")
@@ -258,13 +263,15 @@ pub fn gen_export_unwind_fixture(seed: u64) -> UnwindFixture {
         c.push("        uint64_t mh = fz_mutex_new();\n")
         c.push("        if (mh == 0) return 12;\n")
         c.push("        uint64_t m0 = fz_mutex_step(mh, 0);\n")
-        c.push("        if (m0 == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 13;\n")
+        c.push("        if (m0 == 0 || m0 == 0xDEADBEE1ULL || m0 == 0xDEADBEE2ULL || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 13;\n")
         c.push("        uint64_t mt = fz_mutex_step(mh, 1);\n")
         c.push("        if (mt != 0 || blood_cdylib_last_trap() != 1 || blood_last_trap_code() == 0) return 16;\n")
         c.push("        int64_t mlive = fz_live_handles();\n")
         c.push("        if (mlive > max_live) max_live = mlive;\n")
         c.push("        uint64_t mp = fz_mutex_step(mh, 0);\n")
         c.push("        if (mp == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 17;\n")
+        c.push("        printf(\"MUTEX_POST:%s\\n\", mp == 0xDEADBEE1ULL ? \"retired\" : (mp == 0xDEADBEE2ULL ? \"poisoned\" : \"live\"));\n")
+        c.push("        fflush(stdout);\n")
         c.push("        (void)fz_mutex_drop(mh);\n")
     }
     c.push("    }\n")
@@ -508,6 +515,34 @@ priv fn render_unwind_summary(s: UnwindSummary) -> str {
     out
 }
 
+priv fn save_unwind_bundle(
+    seed_dir: str,
+    seed: u64,
+    verdict: str,
+    blood_src: str,
+    driver_c: str,
+    blood_ver: str,
+    os_arch: str,
+    compiler: str,
+    c_compiler: str,
+    stdout: str,
+    stderr: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pkg_dir = std.path.join(seed_dir, "pkg")
+    let src_dir = std.path.join(pkg_dir, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(seed_dir, "repro-seed-${seed}.blood"), blood_src)?
+    std.sys.write_text(std.path.join(pkg_dir, "package.blood"), FZ_PACKAGE_BLOOD)?
+    std.sys.write_text(std.path.join(pkg_dir, "counter.c"), FZ_COUNTER_C)?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), blood_src)?
+    std.sys.write_text(std.path.join(seed_dir, "driver.c"), driver_c)?
+    let lines = count_lines(blood_src)
+    let lib_name = cdylib_name("app")
+    let repro_cmd = "(cd pkg && ${compiler} --db ../db build --emit cdylib --emit-header ../app.h -o ../${lib_name} app) && ${c_compiler} -std=c11 -O1 -fsanitize=address,undefined -I. driver.c ${lib_name} -Wl,-rpath,. -o driver && BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./driver"
+    let observed = "${verdict} (stdout=${first_line_trim(stdout)}, stderr=${first_line_trim(stderr)})"
+    save_advisory(seed_dir, seed, verdict, blood_ver, "unknown", os_arch, repro_cmd, observed, lines, lines)?
+}
+
 /// Runs the three calibration fixtures (failing loud with exit `2` on mismatch), then executes
 /// seeded `@export` cdylib trap-recovery fixtures under ASan/UBSan and `BLOOD_RT_SCRUB=1`.
 pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -577,15 +612,7 @@ pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.
             let dest = ensure_repro_dir(mut repro_dir)?
             summary.repro_dir = dest.clone()
             let seed_dir = std.path.join(dest, "unwind-seed-${seed}")
-            std.sys.Fs.make_dir_all(seed_dir)?
-            std.sys.write_text(std.path.join(seed_dir, "repro.blood"), blood_src)?
-            std.sys.write_text(std.path.join(seed_dir, "driver.c"), driver_c)?
-            std.sys.write_text(std.path.join(seed_dir, "counter.c"), FZ_COUNTER_C)?
-            let lines = count_lines(blood_src)
-            let lib_name = cdylib_name("app")
-            let repro_cmd = "${compiler} build --emit cdylib --emit-header app.h -o ${lib_name} app && ${c_compiler} -std=c11 -fsanitize=address,undefined -Wl,-rpath,. driver.c ${lib_name} -o driver && BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./driver"
-            let observed = "${verdict} (stdout=${first_line_trim(stdout)}, stderr=${first_line_trim(stderr)})"
-            let _adv = save_advisory(seed_dir, seed, verdict, blood_ver, "unknown", os_arch, repro_cmd, observed, lines, lines)?
+            let _adv = save_unwind_bundle(seed_dir, seed, verdict, blood_src, driver_c, blood_ver, os_arch, compiler, c_compiler, stdout, stderr)?
             summary.findings.push(UnwindFinding { seed, zone, verdict, dir: seed_dir })
         }
 

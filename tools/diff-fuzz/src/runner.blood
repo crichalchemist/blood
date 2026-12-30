@@ -230,10 +230,18 @@ priv fn leading_ident_dash(s: str) -> str {
 
 /// Extracts a coarse crash class tag from a sanitizer, scrub, or signal crash detail string.
 pub fn extract_crash_tag(detail: str) -> str {
-    if split_pair(detail, "AddressSanitizer: ") is .Some((_, rest)) {
-        let tok = leading_ident_dash(rest.trim())
+    if split_pair(detail, "ERROR: AddressSanitizer: ") is .Some((_, rest)) {
+        let tok = leading_ident_dash(std.text.ascii_lower_str(rest.trim()))
         if tok.len() > 0u64 { return "asan_${tok}" }
         return "asan"
+    }
+    if detail.contains("AddressSanitizer:DEADLYSIGNAL") { return "asan_deadlysignal" }
+    if !detail.contains("LeakSanitizer:") {
+        if split_pair(detail, "AddressSanitizer: ") is .Some((_, rest)) {
+            let tok = leading_ident_dash(std.text.ascii_lower_str(rest.trim()))
+            if tok.len() > 0u64 { return "asan_${tok}" }
+            return "asan"
+        }
     }
     if detail.contains("UndefinedBehaviorSanitizer") { return "ubsan" }
     let lower = std.text.ascii_lower_str(detail)
