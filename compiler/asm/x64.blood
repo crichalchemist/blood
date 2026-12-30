@@ -688,6 +688,116 @@ priv fn cvttsd2si(mut a: X64Asm, dst: Reg64, src: Xmm) {
 }
 
 // ---------------------------------------------------------------------------
+// Privileged and system encodings
+// ---------------------------------------------------------------------------
+
+/// `cli`: mask maskable interrupts.
+priv fn cli(mut a: X64Asm) { a.bytes.push(0xFA) }
+
+/// `sti`: unmask maskable interrupts.
+priv fn sti(mut a: X64Asm) { a.bytes.push(0xFB) }
+
+/// `hlt`: halt until an interrupt or reset.
+priv fn hlt(mut a: X64Asm) { a.bytes.push(0xF4) }
+
+/// `iretq`: return from a 64-bit interrupt frame.
+priv fn iretq(mut a: X64Asm) {
+    a.bytes.push(0x48)
+    a.bytes.push(0xCF)
+}
+
+/// `swapgs`: exchange `GS.base` with the kernel GS base MSR.
+priv fn swapgs(mut a: X64Asm) {
+    a.bytes.push(0x0F)
+    a.bytes.push(0x01)
+    a.bytes.push(0xF8)
+}
+
+/// `mfence`: serialize all memory loads and stores.
+priv fn mfence(mut a: X64Asm) { x64_mfence(mut a) }
+
+/// `lfence`: serialize all memory loads.
+priv fn lfence(mut a: X64Asm) {
+    a.bytes.push(0x0F)
+    a.bytes.push(0xAE)
+    a.bytes.push(0xE8)
+}
+
+/// `sfence`: serialize all memory stores.
+priv fn sfence(mut a: X64Asm) {
+    a.bytes.push(0x0F)
+    a.bytes.push(0xAE)
+    a.bytes.push(0xF8)
+}
+
+/// `sgdt [mem]`: store the GDT base and limit (`0F 01 /0`).
+priv fn sgdt_mem(mut a: X64Asm, m: Mem) {
+    begin_mem(mut a, Pfx.None, false, true, 0x01, 0, m)
+}
+
+/// `sidt [mem]`: store the IDT base and limit (`0F 01 /1`).
+priv fn sidt_mem(mut a: X64Asm, m: Mem) {
+    begin_mem(mut a, Pfx.None, false, true, 0x01, 1, m)
+}
+
+/// `lgdt [mem]`: load the GDT base and limit (`0F 01 /2`).
+priv fn lgdt_mem(mut a: X64Asm, m: Mem) {
+    begin_mem(mut a, Pfx.None, false, true, 0x01, 2, m)
+}
+
+/// `lidt [mem]`: load the IDT base and limit (`0F 01 /3`).
+priv fn lidt_mem(mut a: X64Asm, m: Mem) {
+    begin_mem(mut a, Pfx.None, false, true, 0x01, 3, m)
+}
+
+/// `ltr r16`: load a task register selector (`0F 00 /3`).
+priv fn ltr_r16(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, false, 0, r.code())
+    a.bytes.push(0x0F)
+    a.bytes.push(0x00)
+    put_modrm_ext(mut a, 3, r.code())
+}
+
+/// `mov dst, crN`: read a control register (`0F 20 /r`).
+priv fn mov_r_cr(mut a: X64Asm, dst: Reg64, cr: u8) requires cr <= 15u8 {
+    put_rex(mut a, false, cr, dst.code())
+    a.bytes.push(0x0F)
+    a.bytes.push(0x20)
+    a.bytes.push(0xC0 | ((cr & 7) << 3) | (dst.code() & 7))
+}
+
+/// `mov crN, src`: write a control register (`0F 22 /r`).
+priv fn mov_cr_r(mut a: X64Asm, cr: u8, src: Reg64) requires cr <= 15u8 {
+    put_rex(mut a, false, cr, src.code())
+    a.bytes.push(0x0F)
+    a.bytes.push(0x22)
+    a.bytes.push(0xC0 | ((cr & 7) << 3) | (src.code() & 7))
+}
+
+/// `in al, dx`: read a byte from the port in `DX`.
+priv fn in_al_dx(mut a: X64Asm) { a.bytes.push(0xEC) }
+
+/// `out dx, al`: write a byte to the port in `DX`.
+priv fn out_dx_al(mut a: X64Asm) { a.bytes.push(0xEE) }
+
+/// `invlpg [mem]`: invalidate one TLB entry (`0F 01 /7`).
+priv fn invlpg_mem(mut a: X64Asm, m: Mem) {
+    begin_mem(mut a, Pfx.None, false, true, 0x01, 7, m)
+}
+
+/// `rdmsr`: read `EDX:EAX` from the MSR named by `ECX`.
+priv fn rdmsr(mut a: X64Asm) {
+    a.bytes.push(0x0F)
+    a.bytes.push(0x32)
+}
+
+/// `wrmsr`: write `EDX:EAX` to the MSR named by `ECX`.
+priv fn wrmsr(mut a: X64Asm) {
+    a.bytes.push(0x0F)
+    a.bytes.push(0x30)
+}
+
+// ---------------------------------------------------------------------------
 // Finishing
 // ---------------------------------------------------------------------------
 

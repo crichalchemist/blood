@@ -1,0 +1,65 @@
+/// Byte-exact privileged/system x86-64 encodings matched against `clang` + `objdump`.
+namespace compiler
+
+test "x86-64 privileged control and fence encodings match clang" {
+    let a: X64Asm = x64_new()
+    cli(mut a)
+    sti(mut a)
+    hlt(mut a)
+    ud2(mut a)
+    iretq(mut a)
+    swapgs(mut a)
+    mfence(mut a)
+    lfence(mut a)
+    sfence(mut a)
+    let code: [u8] = a.bytes.view_of()
+    assert code.eq(b"\xfa\xfb\xf4\x0f\x0b\x48\xcf\x0f\x01\xf8\x0f\xae\xf0\x0f\xae\xe8\x0f\xae\xf8")
+}
+
+test "x86-64 descriptor-table loads and inline invalidation use their /digit forms" {
+    let a: X64Asm = x64_new()
+    lgdt_mem(mut a, mem_operand(Reg64.Rdi, 0))
+    lidt_mem(mut a, mem_operand(Reg64.Rdi, 0))
+    sgdt_mem(mut a, mem_operand(Reg64.Rdi, 0))
+    sidt_mem(mut a, mem_operand(Reg64.Rdi, 0))
+    lgdt_mem(mut a, mem_operand(Reg64.R9, 0))
+    invlpg_mem(mut a, mem_operand(Reg64.Rdi, 0))
+    let code: [u8] = a.bytes.view_of()
+    assert code[0..3].eq(b"\x0f\x01\x17")
+    assert code[3..6].eq(b"\x0f\x01\x1f")
+    assert code[6..9].eq(b"\x0f\x01\x07")
+    assert code[9..12].eq(b"\x0f\x01\x0f")
+    assert code[12..16].eq(b"\x41\x0f\x01\x11")
+    assert code[16..19].eq(b"\x0f\x01\x3f")
+    assert code.len == 19
+}
+
+test "x86-64 ltr, control-register moves, ports and MSRs match clang" {
+    let a: X64Asm = x64_new()
+    ltr_r16(mut a, Reg64.Rax)
+    ltr_r16(mut a, Reg64.R8)
+    mov_r_cr(mut a, Reg64.Rax, 0)
+    mov_r_cr(mut a, Reg64.Rax, 3)
+    mov_r_cr(mut a, Reg64.Rax, 8)
+    mov_r_cr(mut a, Reg64.R8, 3)
+    mov_cr_r(mut a, 3, Reg64.Rdi)
+    mov_cr_r(mut a, 3, Reg64.R8)
+    in_al_dx(mut a)
+    out_dx_al(mut a)
+    rdmsr(mut a)
+    wrmsr(mut a)
+    let code: [u8] = a.bytes.view_of()
+    assert code[0..3].eq(b"\x0f\x00\xd8")
+    assert code[3..7].eq(b"\x41\x0f\x00\xd8")
+    assert code[7..10].eq(b"\x0f\x20\xc0")
+    assert code[10..13].eq(b"\x0f\x20\xd8")
+    assert code[13..17].eq(b"\x44\x0f\x20\xc0")
+    assert code[17..21].eq(b"\x41\x0f\x20\xd8")
+    assert code[21..24].eq(b"\x0f\x22\xdf")
+    assert code[24..28].eq(b"\x41\x0f\x22\xd8")
+    assert code[28..29].eq(b"\xec")
+    assert code[29..30].eq(b"\xee")
+    assert code[30..32].eq(b"\x0f\x32")
+    assert code[32..34].eq(b"\x0f\x30")
+    assert code.len == 34
+}
