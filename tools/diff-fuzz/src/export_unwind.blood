@@ -522,6 +522,7 @@ priv fn save_unwind_bundle(
     blood_src: str,
     driver_c: str,
     blood_ver: str,
+    commit_sha: str,
     os_arch: str,
     compiler: str,
     c_compiler: str,
@@ -540,7 +541,7 @@ priv fn save_unwind_bundle(
     let lib_name = cdylib_name("app")
     let repro_cmd = "(cd pkg && ${compiler} --db ../db build --emit cdylib --emit-header ../app.h -o ../${lib_name} app) && ${c_compiler} -std=c11 -O1 -fsanitize=address,undefined -I. driver.c ${lib_name} -Wl,-rpath,. -o driver && BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./driver"
     let observed = "${verdict} (stdout=${first_line_trim(stdout)}, stderr=${first_line_trim(stderr)})"
-    save_advisory(seed_dir, seed, verdict, blood_ver, "unknown", os_arch, repro_cmd, observed, lines, lines)?
+    save_advisory(seed_dir, seed, verdict, blood_ver, commit_sha, os_arch, repro_cmd, observed, lines, lines, .ExportUnwind)?
 }
 
 /// Runs the three calibration fixtures (failing loud with exit `2` on mismatch), then executes
@@ -574,6 +575,7 @@ pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.
         }
 
         let blood_ver = detect_blood_version(compiler)
+        let commit_sha = resolve_commit_sha(detect_commit_sha(), blood_ver)
         let os_arch = detect_os_arch()
         let repro_dir = opts.out.trim().clone()
         let summary = UnwindSummary {
@@ -612,7 +614,7 @@ pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.
             let dest = ensure_repro_dir(mut repro_dir)?
             summary.repro_dir = dest.clone()
             let seed_dir = std.path.join(dest, "unwind-seed-${seed}")
-            let _adv = save_unwind_bundle(seed_dir, seed, verdict, blood_src, driver_c, blood_ver, os_arch, compiler, c_compiler, stdout, stderr)?
+            let _adv = save_unwind_bundle(seed_dir, seed, verdict, blood_src, driver_c, blood_ver, commit_sha, os_arch, compiler, c_compiler, stdout, stderr)?
             summary.findings.push(UnwindFinding { seed, zone, verdict, dir: seed_dir })
         }
 

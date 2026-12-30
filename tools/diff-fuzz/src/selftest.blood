@@ -47,6 +47,14 @@ priv fn check_mismatch_detection() -> bool {
         outcomes: [Outcome.Value { value: "10" }, Outcome.Value { value: "100" }],
         raw_details: ["", ""],
     }
+    let r_to_mixed = [
+        ModeRun { mode: .Vm, exit_status: "code(1)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [Outcome.Value { value: "10" }], raw_details: [""] },
+        ModeRun { mode: .Scrub, exit_status: "timed_out", timed_out: true, parse_error: "", stdout: "", stderr: "", outcomes: [Outcome.Timeout], raw_details: [""] },
+    ]
+    if slot_mismatch_kind(r_to_mixed, 0u64) != "" { return false }
+    if slot_mismatch_signature(r_to_mixed, 0u64) != "" { return false }
+    if slot_is_verdict(r_to_mixed, 0u64) { return false }
+    if !slot_any_timeout(r_to_mixed, 0u64) { return false }
     let runs = [r_vm, r_nat]
     if slot_mismatch_kind(runs, 0u64) != "" { return false }
     slot_mismatch_kind(runs, 1u64) == "value_vs_value"
@@ -362,6 +370,20 @@ priv fn check_advisory_format() -> bool {
         "repro-seed-77.blood",
         120u64,
         14u64,
+        .Ownership,
+    )
+    let md_unwind = render_advisory_md(
+        78u64,
+        "DEFER_SKIPPED_LEAK",
+        "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
+        "9278c48e",
+        "linux x86_64",
+        "cd /tmp/bundle && sh run.sh",
+        "DEFER_SKIPPED_LEAK (stdout=LEAK:5, stderr=)",
+        "repro-seed-78.blood",
+        58u64,
+        58u64,
+        .ExportUnwind,
     )
     md.contains("blood 0.0.26")
         && md.contains("51c4380d5")
@@ -369,6 +391,14 @@ priv fn check_advisory_format() -> bool {
         && md.contains("repro-seed-77.blood")
         && md.contains("compiler/own/")
         && md.contains("120 -> 14 lines")
+        && commit_sha_from_version("blood 0.0.26 (#9278c48e, store vintage #33f2e756)") == "9278c48e"
+        && commit_sha_from_version("blood 0.0.26-test") == ""
+        && resolve_commit_sha("unknown", "blood 0.0.26 (#9278c48e, store vintage #33f2e756)") == "9278c48e"
+        && resolve_commit_sha("51c4380d5", "blood 0.0.26 (#9278c48e, store vintage #33f2e756)") == "51c4380d5"
+        && md_unwind.contains("@export trap-recovery finding")
+        && md_unwind.contains("**Commit SHA:** `9278c48e`")
+        && md_unwind.contains("std/rt/")
+        && !md_unwind.contains("compiler/own/")
 }
 
 pub fn run_self_tests() -> SelfTestReport {

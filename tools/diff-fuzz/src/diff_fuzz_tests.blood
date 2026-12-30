@@ -161,6 +161,12 @@ test "unanimous non-verdicts are not counted as verdicts and exit nonzero" {
     assert slot_mismatch_kind(r_to, 0u64) == ""
     assert !slot_is_verdict(r_to, 0u64)
 
+    let r_to_mixed = [make_single_run(.LlvmDev, .Value { value: "0" }), make_single_run(.Scrub, .Timeout)]
+    assert slot_mismatch_kind(r_to_mixed, 0u64) == ""
+    assert slot_mismatch_signature(r_to_mixed, 0u64) == ""
+    assert !slot_is_verdict(r_to_mixed, 0u64)
+    assert slot_any_timeout(r_to_mixed, 0u64)
+
     let r_trap = [make_single_run(.Vm, .Trap { kind: "division_by_zero" }), make_single_run(.LlvmDev, .Trap { kind: "division_by_zero" })]
     assert slot_mismatch_kind(r_trap, 0u64) == ""
     assert slot_is_verdict(r_trap, 0u64)
@@ -3077,6 +3083,7 @@ test "shrinker preserves exact failure signature and formats SECURITY.md advisor
             "value vs. ERROR: AddressSanitizer: heap-use-after-free",
             120u64,
             14u64,
+            .Ownership,
         )?
         assert adv_path == std.path.join(temp.path(), "advisory-seed-77.md")
         let disk_md = std.sys.Fs.read_text(adv_path)?
@@ -3211,7 +3218,7 @@ exit 2
         let fuzz_src = r#"#!/bin/sh
 set -u
 if [ "${1:-}" = "--version" ]; then
-  echo "blood 0.0.26-test"
+  echo "blood 0.0.26-test (#abc12345, store vintage #33f2e756)"
   exit 0
 fi
 shift 3
@@ -3257,7 +3264,90 @@ exit 2
         assert adv1.contains("blood 0.0.26-test")
         assert adv1.contains("value_vs_crash:asan_heap-use-after-free")
         assert adv1.contains("--asan")
+        assert !adv1.contains("**Commit SHA:** `unknown`")
         let adv3 = std.sys.Fs.read_text(std.path.join(out_dir, "advisory-seed-3.md"))?
         assert adv3.contains("value_vs_crash:asan_stack-buffer-overflow")
+    }
+}
+
+test "Tier 2 scrub timeout is a non-verdict and does not report a value_vs_timeout hit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bdf-scrub-to")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let scratch = std.sys.Fs.resolve(temp.path())?
+        let out_dir = std.path.join(scratch, "out")
+        let fuzz_bin = std.path.join(scratch, "fake-scrub-timeout")
+        let fuzz_src = r#"#!/bin/sh
+set -u
+if [ "${1:-}" = "--version" ]; then
+  echo "blood 0.0.26-test (#abc12345, store vintage #33f2e756)"
+  exit 0
+fi
+shift 3
+if [ "${1:-}" = "check" ]; then
+  echo '{"ok":true,"diagnostics":[]}'
+  exit 0
+fi
+if [ "${1:-}" = "test" ]; then
+  if [ "${BLOOD_RT_SCRUB:-}" = "1" ]; then
+    echo '{"choices":[{"name":"fuzz.t_0","engine":"native","refusal":"","observation":{"engine":"native","stop":"Timeout","detail":"","cutover":""}}],"refusals":[]}'
+    exit 0
+  fi
+  echo '{"choices":[{"name":"fuzz.t_0","engine":"native","refusal":"","observation":{"engine":"native","stop":"Complete","detail":"","cutover":""}}],"refusals":[]}'
+  exit 0
+fi
+exit 2
+"#
+        write_executable_script(fuzz_bin, fuzz_src)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let opts = cli.parse<Options>([
+            "--ownership", "--compiler", fuzz_bin, "--modes", "llvm-dev,asan-dev,scrub",
+            "--seeds", "1..2", "--batch", "1", "--max-shrink-steps", "0",
+            "--out", out_dir.clone(), "--json",
+        ])?
+        assert run_fuzz(opts) == 1u8
+        let summary_json = std.sys.Stdio.Capture.stdout_text()?
+        assert summary_json.contains("\"generated\":1")
+        assert summary_json.contains("\"compile_ok\":1")
+        assert summary_json.contains("\"matched\":0")
+        assert summary_json.contains("\"mismatched\":0")
+        assert summary_json.contains("\"non_verdicts\":1")
+        assert summary_json.contains("\"timeouts\":1")
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-1.blood"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-1.json"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "advisory-seed-1.md"))?
+    }
+}
+
+test "export_unwind advisory bundle records commit fallback and unwind scope metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("bdf-uadv")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let seed_dir = std.path.join(temp.path(), "unwind-seed-0")
+        let blood_ver = "blood 0.0.26 (#9278c48e, store vintage #33f2e756)"
+        let commit_sha = resolve_commit_sha("unknown", blood_ver)
+        assert commit_sha == "9278c48e"
+        let adv_path = save_unwind_bundle(
+            seed_dir,
+            0u64,
+            "DEFER_SKIPPED_LEAK",
+            "namespace app\npub fn f() -> u64 { 0u64 }\n",
+            "int main(void) { return 0; }\n",
+            blood_ver,
+            commit_sha,
+            "linux x86_64",
+            "/opt/blood/blood",
+            "/usr/bin/clang",
+            "LEAK:5\n",
+            "",
+        )?
+        assert adv_path == std.path.join(seed_dir, "advisory-seed-0.md")
+        let md = std.sys.Fs.read_text(adv_path)?
+        assert md.contains("**Commit SHA:** `9278c48e`")
+        assert md.contains("@export trap-recovery finding")
+        assert md.contains("**Component:** `std/rt/` or `compiler/llvm/`")
+        assert md.contains("DEFER_SKIPPED_LEAK")
+        assert !md.contains("compiler/own/")
     }
 }
