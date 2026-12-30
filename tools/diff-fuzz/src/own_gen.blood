@@ -1,0 +1,451 @@
+/// Seeded generator of ownership-hostile, 100% safe Blood programs covering four stress zones:
+/// nested callbacks, open generic slots, reallocating views, and cyclic arena graphs.
+///
+/// Each emitted case `slot` uses `C<slot>_*` / `c<slot>_*` prefixes so batches compose cleanly
+/// and `shrink.blood` can isolate a case verbatim. Every heap string uses a >40-byte literal
+/// prefix so small-string storage is bypassed and ASan / `BLOOD_RT_SCRUB=1` observe real heap memory.
+namespace diff_fuzz;
+
+pub const OWN_HEAP_PREFIX: str = "blood-own-fuzz-heap-payload-0123456789abcdef-"
+
+@derive(Copy, Eq)
+pub enum OwnZone {
+    Callbacks,
+    OpenSlots,
+    ReallocViews,
+    ArenaGraphs,
+}
+
+pub fn own_zone_of(seed: u64) -> OwnZone {
+    let pick = seed % 4u64
+    if pick == 0u64 { .Callbacks }
+    else if pick == 1u64 { .OpenSlots }
+    else if pick == 2u64 { .ReallocViews }
+    else { .ArenaGraphs }
+}
+
+pub fn own_zone_name(z: OwnZone) -> str {
+    match z {
+        .Callbacks => "callbacks"
+        .OpenSlots => "open-slots"
+        .ReallocViews => "realloc-views"
+        .ArenaGraphs => "arena-graphs"
+    }
+}
+
+priv fn emit_preamble(mut out: str, tp: str, fp: str) {
+    out.push("fn ${fp}_mix(h: u64, v: u64) -> u64 {\n")
+    out.push("    (h ^ v).wrapping_mul(11400714819323198485u64).wrapping_add(14029467366897019727u64)\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_heap(tag: str) -> str {\n")
+    out.push("    std.text.concat(\"${OWN_HEAP_PREFIX}\", tag)\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_checksum(s: view str) -> u64 {\n")
+    out.push("    let h: u64 = 14695981039346656037u64\n")
+    out.push("    for i in 0u64..s.len {\n")
+    out.push("        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)\n")
+    out.push("    }\n")
+    out.push("    h\n")
+    out.push("}\n\n")
+    let _ = tp
+}
+
+priv fn emit_case_footer(mut out: str, slot: u64, needs_pool: bool) {
+    out.push("    acc\n")
+    out.push("}\n\n")
+    out.push("test \"t_${slot}\" {\n")
+    if needs_pool {
+        out.push("    provide { std.tasks.Tasks = std.tasks.PoolTasks } {\n")
+        out.push("        assert case_${slot}() == 0u64\n")
+        out.push("    }\n")
+    } else {
+        out.push("    assert case_${slot}() == 0u64\n")
+    }
+    out.push("}\n")
+}
+
+priv fn emit_callbacks_zone(mut out: str, slot: u64, seed: u64, mut r: std.rand.Rng, allow_fork: bool) {
+    let tp = "C${slot}"
+    let fp = "c${slot}"
+    let wrap_depth = rng_range(mut r, 2u64, 3u64)
+    let use_fn_ptr = rng_bool(mut r)
+    let do_defer = rng_bool(mut r)
+    let do_fork = allow_fork && rng_bool(mut r)
+    let risky_fork = do_fork && rng_chance(mut r, 35u64)
+    let rec_fuel = rng_range(mut r, 2u64, 5u64)
+    let mix_salt = rng_next(mut r) & 0xFFFF_FFFFu64
+
+    out.push("struct ${tp}_Frame { pub label: str, pub count: u64 }\n\n")
+    out.push("fn ${fp}_pass_cb(s: view str, g: (view str) -> u64 from { g }) -> u64 {\n")
+    out.push("    g(s)\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_inner_cb(s: view str, mut buf: str, f: (view str) -> u64 from { f }) -> u64 {\n")
+    out.push("    buf.push(\"-in\")\n")
+    out.push("    ${fp}_mix(f(s), ${fp}_checksum(buf))\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_wrap_cb(s: view str, mut buf: str, fr: ${tp}_Frame, f: (view str) -> u64 from { f }) -> u64 {\n")
+    if wrap_depth == 3u64 {
+        out.push("    ${fp}_pass_cb(s, |y: view str| -> u64 {\n")
+        out.push("        buf.push(\"-out\")\n")
+        out.push("        ${fp}_pass_cb(y, |x: view str| -> u64 {\n")
+        out.push("            let n = ${fp}_inner_cb(x, mut buf, f)\n")
+        out.push("            ${fp}_mix(n, fr.count ^ ${fp}_checksum(fr.label))\n")
+        out.push("        })\n")
+        out.push("    })\n")
+    } else {
+        out.push("    ${fp}_pass_cb(s, |x: view str| -> u64 {\n")
+        out.push("        let n = ${fp}_inner_cb(x, mut buf, f)\n")
+        out.push("        ${fp}_mix(n, fr.count ^ ${fp}_checksum(fr.label))\n")
+        out.push("    })\n")
+    }
+    out.push("}\n\n")
+    out.push("fn ${fp}_fn_cb(s: view str, f: fn(view str) -> u64) -> u64 {\n")
+    out.push("    f(s)\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_move_cb(move fr: ${tp}_Frame, f: |move ${tp}_Frame| -> u64) -> u64 {\n")
+    out.push("    f(move fr)\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_rec_cb(fuel: u64, s: view str, f: (view str) -> u64 from { f }) -> u64 {\n")
+    out.push("    if fuel == 0u64 { return f(s) }\n")
+    out.push("    let cur = ${fp}_mix(f(s), fuel)\n")
+    out.push("    ${fp}_mix(cur, ${fp}_rec_cb(fuel - 1u64, s, f))\n")
+    out.push("}\n\n")
+    if do_fork {
+        out.push("fn ${fp}_fork_cb(tag: str, f: fn(str) -> u64) -> u64 needs { std.tasks.Tasks } {\n")
+        out.push("    scope {\n")
+        if risky_fork {
+            out.push("        let t = fork { f(tag) }\n")
+            out.push("        std.tasks.Task.join_ok(move t)\n")
+        } else {
+            out.push("        let owned = ${fp}_heap(tag)\n")
+            out.push("        let t = fork { ${fp}_checksum(owned) }\n")
+            out.push("        ${fp}_mix(f(tag), std.tasks.Task.join_ok(move t))\n")
+        }
+        out.push("    }\n")
+        out.push("}\n\n")
+        out.push("fn ${fp}_score_owned(s: str) -> u64 { ${fp}_checksum(s) }\n\n")
+    }
+    if use_fn_ptr {
+        out.push("fn ${fp}_score_view(s: view str) -> u64 { ${fp}_checksum(s) ^ ${mix_salt}u64 }\n\n")
+    }
+
+    if do_fork {
+        out.push("pub fn case_${slot}() -> u64 needs { std.tasks.Tasks } {\n")
+    } else {
+        out.push("pub fn case_${slot}() -> u64 {\n")
+    }
+    out.push("    let acc: u64 = ${seed}u64\n")
+    out.push("    let base = ${fp}_heap(\"cb-${seed}\")\n")
+    out.push("    let work = ${fp}_heap(\"buf-${seed}\")\n")
+    out.push("    let fr = ${tp}_Frame { label: ${fp}_heap(\"fr-${seed}\"), count: ${mix_salt}u64 }\n")
+    out.push("    {\n")
+    out.push("        let kept = ${fp}_heap(\"cap-${seed}\")\n")
+    if do_defer {
+        out.push("        defer { acc = ${fp}_mix(acc, ${fp}_checksum(kept)) }\n")
+    }
+    out.push("        acc = ${fp}_mix(acc, ${fp}_wrap_cb(base, mut work, fr, |v: view str| -> u64 { ${fp}_mix(${fp}_checksum(v), ${fp}_checksum(kept)) }))\n")
+    out.push("        acc = ${fp}_mix(acc, ${fp}_rec_cb(${rec_fuel}u64, base, |v: view str| -> u64 { ${fp}_mix(${fp}_checksum(v), ${mix_salt}u64) }))\n")
+    out.push("    }\n")
+    if use_fn_ptr {
+        out.push("    acc = ${fp}_mix(acc, ${fp}_fn_cb(base, ${fp}_score_view))\n")
+    } else {
+        out.push("    acc = ${fp}_mix(acc, ${fp}_fn_cb(base, |v: view str| -> u64 { ${fp}_checksum(v) }))\n")
+    }
+    out.push("    let moved_fr = ${tp}_Frame { label: ${fp}_heap(\"mv-${seed}\"), count: acc }\n")
+    out.push("    acc = ${fp}_mix(acc, ${fp}_move_cb(move moved_fr, |move x: ${tp}_Frame| -> u64 { ${fp}_mix(x.count, ${fp}_checksum(x.label)) }))\n")
+    if do_fork {
+        out.push("    acc = ${fp}_mix(acc, ${fp}_fork_cb(${fp}_heap(\"fk-${seed}\"), ${fp}_score_owned))\n")
+    }
+    emit_case_footer(mut out, slot, do_fork)
+}
+
+priv fn emit_open_slots_zone(mut out: str, slot: u64, seed: u64, mut r: std.rand.Rng) {
+    let tp = "C${slot}"
+    let fp = "c${slot}"
+    let loop_kind = rng_below(mut r, 2u64)
+    let use_map = rng_bool(mut r)
+    let risky_slot = rng_chance(mut r, 25u64)
+    let generic_copy_bound = !risky_slot
+    let push_count = rng_range(mut r, 8u64, 24u64)
+    let fail_at = rng_range(mut r, 3u64, push_count)
+
+    out.push("struct ${tp}_GNode<T> { pub v: view str, pub extra: T }\n\n")
+    out.push("struct ${tp}_SlotErr { pub code: u64, pub msg: str }\n\n")
+    out.push("fn ${fp}_step_slot(i: u64, lim: u64) -> str fails { ${tp}_SlotErr } {\n")
+    out.push("    if i == lim { fail ${tp}_SlotErr { code: i, msg: ${fp}_heap(\"err-${seed}\") } }\n")
+    out.push("    ${fp}_heap(\"slot-${seed}\")\n")
+    out.push("}\n\n")
+    out.push("fn ${fp}_fill_direct(mut dst: [${tp}_GNode<u64>], tag: view str) {\n")
+    out.push("    for i in 0u64..dst.len {\n")
+    out.push("        dst[i] = ${tp}_GNode<u64> { v: tag, extra: i.wrapping_mul(17u64) }\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    if generic_copy_bound {
+        out.push("fn ${fp}_fill_gen<T: std.Copy>(mut dst: [${tp}_GNode<T>], tag: view str, extra: T) {\n")
+    } else {
+        out.push("fn ${fp}_fill_gen<T>(mut dst: [${tp}_GNode<T>], tag: view str, extra: T) {\n")
+    }
+    out.push("    for i in 0u64..dst.len {\n")
+    out.push("        dst[i] = ${tp}_GNode<T> { v: tag, extra: extra }\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+
+    out.push("pub fn case_${slot}() -> u64 {\n")
+    out.push("    let acc: u64 = ${seed}u64\n")
+    out.push("    let anchor = ${fp}_heap(\"anchor-${seed}\")\n")
+    out.push("    let nodes: Vec<${tp}_GNode<u64>> = Vec.new()\n")
+    out.push("    let kept: Vec<str> = Vec.new()\n")
+    if use_map {
+        out.push("    let tbl: Map<str, str> = Map.new()\n")
+    }
+    if loop_kind == 0u64 {
+        out.push("    for i in 0u64..${push_count}u64 {\n")
+        out.push("        let got = try {\n")
+        out.push("            ${fp}_step_slot(i, ${fail_at}u64)?\n")
+        out.push("        } catch {\n")
+        out.push("            ${tp}_SlotErr { code, msg } => {\n")
+        out.push("                acc = ${fp}_mix(acc, code ^ ${fp}_checksum(msg))\n")
+        out.push("                ${fp}_heap(\"recover-${seed}\")\n")
+        out.push("            }\n")
+        out.push("        }\n")
+        if use_map {
+            out.push("        std.Map.insert(mut tbl, ${fp}_heap(\"k-${seed}\"), got.clone())\n")
+        }
+        out.push("        std.Vec.push(mut kept, move got)\n")
+        out.push("        std.Vec.push(mut nodes, ${tp}_GNode<u64> { v: anchor, extra: i })\n")
+        out.push("    }\n")
+    } else {
+        out.push("    let wi: u64 = 0u64\n")
+        out.push("    while wi < ${push_count}u64 {\n")
+        out.push("        let got = try {\n")
+        out.push("            ${fp}_step_slot(wi, ${fail_at}u64)?\n")
+        out.push("        } catch {\n")
+        out.push("            ${tp}_SlotErr { code, msg } => {\n")
+        out.push("                acc = ${fp}_mix(acc, code ^ ${fp}_checksum(msg))\n")
+        out.push("                ${fp}_heap(\"recover-${seed}\")\n")
+        out.push("            }\n")
+        out.push("        }\n")
+        if use_map {
+            out.push("        std.Map.insert(mut tbl, ${fp}_heap(\"kw-${seed}\"), got.clone())\n")
+        }
+        out.push("        std.Vec.push(mut kept, move got)\n")
+        out.push("        std.Vec.push(mut nodes, ${tp}_GNode<u64> { v: anchor, extra: wi })\n")
+        out.push("        wi = wi + 1u64\n")
+        out.push("    }\n")
+    }
+    out.push("    let slots: [${tp}_GNode<u64>; 4] = [\n")
+    out.push("        ${tp}_GNode<u64> { v: anchor, extra: 0u64 },\n")
+    out.push("        ${tp}_GNode<u64> { v: anchor, extra: 1u64 },\n")
+    out.push("        ${tp}_GNode<u64> { v: anchor, extra: 2u64 },\n")
+    out.push("        ${tp}_GNode<u64> { v: anchor, extra: 3u64 },\n")
+    out.push("    ]\n")
+    out.push("    ${fp}_fill_direct(mut slots[0..4], anchor)\n")
+    if risky_slot {
+        out.push("    {\n")
+        out.push("        let tmp = ${fp}_heap(\"tmp-${seed}\")\n")
+        out.push("        ${fp}_fill_gen<u64>(mut slots[0..2], tmp, 9u64)\n")
+        out.push("    }\n")
+    } else {
+        out.push("    ${fp}_fill_gen<u64>(mut slots[0..4], anchor, 9u64)\n")
+    }
+    out.push("    for n in nodes {\n")
+    out.push("        acc = ${fp}_mix(acc, n.extra ^ ${fp}_checksum(n.v))\n")
+    out.push("    }\n")
+    out.push("    for s in slots {\n")
+    out.push("        acc = ${fp}_mix(acc, s.extra ^ ${fp}_checksum(s.v))\n")
+    out.push("    }\n")
+    emit_kept_and_map_mix(mut out, fp, use_map)
+    emit_case_footer(mut out, slot, false)
+}
+
+priv fn emit_kept_and_map_mix(mut out: str, fp: str, use_map: bool) {
+    out.push("    for k in kept {\n")
+    out.push("        acc = ${fp}_mix(acc, ${fp}_checksum(k))\n")
+    out.push("    }\n")
+    if use_map {
+        out.push("    acc = ${fp}_mix(acc, std.Map.len(tbl))\n")
+    }
+}
+
+priv fn emit_realloc_views_zone(mut out: str, slot: u64, seed: u64, mut r: std.rand.Rng) {
+    let tp = "C${slot}"
+    let fp = "c${slot}"
+    let extract_mode = rng_below(mut r, 4u64)
+    let container_mode = rng_below(mut r, 3u64)
+    let risky_uaf = rng_chance(mut r, 30u64)
+
+    out.push("struct ${tp}_ViewHold { pub v: view str }\n\n")
+    out.push("fn ${fp}_borrow_first(xs: Vec<str>) -> view str from { xs } {\n")
+    out.push("    xs[0u64]\n")
+    out.push("}\n\n")
+
+    out.push("pub fn case_${slot}() -> u64 {\n")
+    out.push("    let acc: u64 = ${seed}u64\n")
+    out.push("    let xs: Vec<str> = Vec.new()\n")
+    out.push("    std.Vec.push(mut xs, ${fp}_heap(\"first-${seed}\"))\n")
+    out.push("    let bytes: Vec<u8> = Vec.new()\n")
+    out.push("    std.Vec.push(mut bytes, 65u8)\n")
+    out.push("    let mp: Map<str, str> = Map.new()\n")
+    out.push("    let key0 = ${fp}_heap(\"key0-${seed}\")\n")
+    out.push("    std.Map.insert(mut mp, key0.clone(), ${fp}_heap(\"val0-${seed}\"))\n")
+
+    if extract_mode == 0u64 {
+        out.push("    let v0: view str = ${fp}_borrow_first(xs)\n")
+    } else if extract_mode == 1u64 {
+        out.push("    let hold = ${tp}_ViewHold { v: ${fp}_borrow_first(xs) }\n")
+        out.push("    let v0: view str = hold.v\n")
+    } else if extract_mode == 2u64 {
+        out.push("    let v0: view str = match std.Vec.get_view(xs, 0u64) {\n")
+        out.push("        .Some { value } => value\n")
+        out.push("        .None => ${fp}_borrow_first(xs)\n")
+        out.push("    }\n")
+    } else {
+        out.push("    let v0: view str = match std.Map.get_view_str(mp, key0) {\n")
+        out.push("        .Some { value } => value\n")
+        out.push("        .None => ${fp}_borrow_first(xs)\n")
+        out.push("    }\n")
+    }
+
+    if !risky_uaf {
+        out.push("    acc = ${fp}_mix(acc, ${fp}_checksum(v0))\n")
+    }
+
+    out.push("    for i in 0u64..64u64 {\n")
+    if container_mode == 0u64 {
+        out.push("        std.Vec.push(mut xs, ${fp}_heap(\"grow-${seed}\"))\n")
+        if rng_bool(mut r) {
+            out.push("        xs[0u64] = ${fp}_heap(\"ovw-${seed}\")\n")
+        }
+    } else if container_mode == 1u64 {
+        out.push("        std.Vec.push(mut bytes, (i & 255u64).to_u8())\n")
+        out.push("        std.Vec.push(mut xs, ${fp}_heap(\"byte-str-${seed}\"))\n")
+    } else {
+        out.push("        std.Map.insert(mut mp, ${fp}_heap(\"mk-${seed}\"), ${fp}_heap(\"mv-${seed}\"))\n")
+        out.push("        std.Vec.push(mut xs, ${fp}_heap(\"ms-${seed}\"))\n")
+    }
+    out.push("    }\n")
+
+    if risky_uaf {
+        out.push("    acc = ${fp}_mix(acc, ${fp}_checksum(v0))\n")
+    } else {
+        out.push("    let v1: view str = ${fp}_borrow_first(xs)\n")
+        out.push("    acc = ${fp}_mix(acc, ${fp}_checksum(v1))\n")
+    }
+    out.push("    acc = ${fp}_mix(acc, xs.len() ^ bytes.len() ^ std.Map.len(mp))\n")
+    emit_case_footer(mut out, slot, false)
+}
+
+priv fn emit_arena_graphs_zone(mut out: str, slot: u64, seed: u64, mut r: std.rand.Rng) {
+    let tp = "C${slot}"
+    let fp = "c${slot}"
+    let node_count = rng_range(mut r, 4u64, 8u64)
+    let walk_fuel = rng_range(mut r, 8u64, 24u64)
+    let placement = rng_below(mut r, 3u64)
+    let risky_escape = placement == 2u64 && rng_chance(mut r, 35u64)
+
+    out.push("struct ${tp}_GraphNode { pub next: u64, pub alt: u64, pub label: str }\n\n")
+    if placement == 1u64 {
+        out.push("fn ${fp}_fold_slice(xs: [u64], f: ([u64]) -> u64 from { f }) -> u64 {\n")
+        out.push("    f(xs)\n")
+        out.push("}\n\n")
+    }
+    out.push("fn ${fp}_walk_graph(nodes: Vec<${tp}_GraphNode>, start: u64, fuel: u64) -> u64 {\n")
+    out.push("    let cur: u64 = start\n")
+    out.push("    let h: u64 = 0u64\n")
+    out.push("    for step in 0u64..fuel {\n")
+    out.push("        let idx = cur % nodes.len()\n")
+    out.push("        let nd = nodes[idx]\n")
+    out.push("        h = ${fp}_mix(h, idx ^ ${fp}_checksum(nd.label))\n")
+    out.push("        cur = if (step & 1u64) == 0u64 { nd.next } else { nd.alt }\n")
+    out.push("    }\n")
+    out.push("    h\n")
+    out.push("}\n\n")
+
+    out.push("pub fn case_${slot}() -> u64 {\n")
+    out.push("    let acc: u64 = ${seed}u64\n")
+    out.push("    let graph: Vec<${tp}_GraphNode> = Vec.new()\n")
+    out.push("    for i in 0u64..${node_count}u64 {\n")
+    out.push("        let next_i = if i == 0u64 { 0u64 } else { (i + 1u64) % ${node_count}u64 }\n")
+    out.push("        let alt_i = if i == 0u64 { ${node_count - 1u64}u64 } else { i - 1u64 }\n")
+    out.push("        std.Vec.push(mut graph, ${tp}_GraphNode { next: next_i, alt: alt_i, label: ${fp}_heap(\"gn-${seed}\") })\n")
+    out.push("    }\n")
+    out.push("    acc = ${fp}_mix(acc, ${fp}_walk_graph(graph, 0u64, ${walk_fuel}u64))\n")
+
+    if placement == 0u64 {
+        out.push("    let arena_h: u64 = provide { std.mem.Arena } {\n")
+        out.push("        let scratch: [u64] = std.slice.new<u64>(${node_count}u64, 0u64)\n")
+        out.push("        for i in 0u64..scratch.len {\n")
+        out.push("            scratch[i] = graph[i].next.wrapping_add(i)\n")
+        out.push("        }\n")
+        out.push("        let sum: u64 = 0u64\n")
+        out.push("        for v in scratch { sum = ${fp}_mix(sum, v) }\n")
+        out.push("        sum\n")
+        out.push("    }\n")
+        out.push("    acc = ${fp}_mix(acc, arena_h)\n")
+    } else if placement == 1u64 {
+        out.push("    let arena_h: u64 = provide { std.mem.Arena } {\n")
+        out.push("        let scratch: [u64] = std.slice.new<u64>(${node_count}u64, 7u64)\n")
+        out.push("        scratch[0u64] = ${walk_fuel}u64\n")
+        out.push("        ${fp}_fold_slice(scratch, |xs: [u64]| -> u64 {\n")
+        out.push("            let s: u64 = 0u64\n")
+        out.push("            for x in xs { s = ${fp}_mix(s, x) }\n")
+        out.push("            s\n")
+        out.push("        })\n")
+        out.push("    }\n")
+        out.push("    acc = ${fp}_mix(acc, arena_h)\n")
+    } else if risky_escape {
+        out.push("    let leaked: [u64] = provide { std.mem.Arena } {\n")
+        out.push("        let outer_s: [u64] = std.slice.new<u64>(${node_count}u64, 1u64)\n")
+        out.push("        let inner_s: [u64] = provide { std.mem.Arena } {\n")
+        out.push("            std.slice.new<u64>(2u64, 9u64)\n")
+        out.push("        }\n")
+        out.push("        outer_s[0u64] = inner_s[0u64]\n")
+        out.push("        outer_s\n")
+        out.push("    }\n")
+        out.push("    acc = ${fp}_mix(acc, leaked[0u64])\n")
+    } else {
+        out.push("    let arena_h: u64 = provide { std.mem.Arena } {\n")
+        out.push("        let outer_s: [u64] = std.slice.new<u64>(${node_count}u64, 1u64)\n")
+        out.push("        let inner_h: u64 = provide { std.mem.Arena } {\n")
+        out.push("            let inner_s: [u64] = std.slice.new<u64>(4u64, 9u64)\n")
+        out.push("            inner_s[0u64] = ${walk_fuel}u64\n")
+        out.push("            ${fp}_mix(inner_s[0u64], outer_s[0u64])\n")
+        out.push("        }\n")
+        out.push("        outer_s[0u64] = inner_h\n")
+        out.push("        ${fp}_mix(outer_s[0u64], inner_h)\n")
+        out.push("    }\n")
+        out.push("    acc = ${fp}_mix(acc, arena_h)\n")
+    }
+    emit_case_footer(mut out, slot, false)
+}
+
+pub fn gen_own_case(seed: u64, slot: u64, allow_fork: bool) -> str {
+    let r = rng_new(seed ^ 0xD1B5_4A32_D192_ED03u64)
+    let zone = own_zone_of(seed)
+    let tp = "C${slot}"
+    let fp = "c${slot}"
+    let out = "// seed: ${seed} zone: ${own_zone_name(zone)}\n"
+    emit_preamble(mut out, tp, fp)
+    match zone {
+        .Callbacks => emit_callbacks_zone(mut out, slot, seed, mut r, allow_fork)
+        .OpenSlots => emit_open_slots_zone(mut out, slot, seed, mut r)
+        .ReallocViews => emit_realloc_views_zone(mut out, slot, seed, mut r)
+        .ArenaGraphs => emit_arena_graphs_zone(mut out, slot, seed, mut r)
+    }
+    out
+}
+
+pub fn gen_own_single(seed: u64, allow_fork: bool) -> str {
+    let out = "namespace fuzz;\n\n"
+    out.push(gen_own_case(seed, 0u64, allow_fork))
+    out
+}
+
+pub fn gen_own_batch(seeds: [u64], allow_fork: bool) -> str {
+    let out = "namespace fuzz;\n"
+    for i in 0u64..seeds.len() {
+        out.push("\n")
+        out.push(gen_own_case(seeds[i], i, allow_fork))
+    }
+    out
+}

@@ -3085,3 +3085,26 @@ test "shrinker preserves exact failure signature and formats SECURITY.md advisor
         assert disk_md.contains("120 -> 14 lines (`repro-seed-77.blood`)")
     }
 }
+
+test "own_gen is deterministic, safe, heap-sized, and covers all four non-cdylib stress zones" {
+    let a = gen_own_single(11u64, false)
+    let b = gen_own_single(11u64, false)
+    let c = gen_own_single(12u64, false)
+    assert a == b && a != c
+    assert !a.contains("unsafe") && !a.contains("std.Unsafe") && !a.contains("std.rt.")
+    assert a.contains("pub fn case_0() -> u64") && a.contains("test \"t_0\"")
+    let saw_cb = false
+    let saw_open = false
+    let saw_realloc = false
+    let saw_arena = false
+    let saw_heap = false
+    for s in 1u64..48u64 {
+        let src = gen_own_single(s, true)
+        if src.contains("blood-own-fuzz-heap-payload-0123456789") { saw_heap = true }
+        if src.contains("_wrap_cb(") || src.contains("_rec_cb(") { saw_cb = true }
+        if src.contains("struct C0_GNode<") && src.contains("Vec.push") { saw_open = true }
+        if src.contains("_borrow_first(") && src.contains("0u64..64u64") { saw_realloc = true }
+        if src.contains("provide { std.mem.Arena }") && src.contains("_GraphNode") { saw_arena = true }
+    }
+    assert saw_heap && saw_cb && saw_open && saw_realloc && saw_arena
+}
