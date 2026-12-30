@@ -363,9 +363,20 @@ priv fn osf_gen_realloc_views(mut r: OsfRng) -> str {
     let shape = osf_pick(mut r, 4u64)
     let ret_view = osf_bool(mut r)
     let conditional = osf_bool(mut r)
+    let view_after = osf_bool(mut r)
     if shape == 0u64 {
         let act = osf_one(mut r, ["s = mk_str()", "s = std.text.concat(s, \"!\")", "bump_str(mut s)"])
         let act_stmt = if conditional { "    if c { ${act} }\n" } else { "    ${act}\n" }
+        if !view_after {
+            return """
+fn t(c: bool) -> u64 {
+    let s = mk_long()
+    let v: view str = s[0..4]
+    let n: u64 = v.len
+${act_stmt}    n + s.len
+}
+"""
+        }
         let ret = if ret_view { "view str" } else { "u64" }
         let tail = if ret_view { "v" } else { "v.len + s.len" }
         return """
@@ -384,6 +395,16 @@ ${act_stmt}    ${tail}
             "xs = std.Vec.new<str>()",
         ])
         let act_stmt = if conditional { "    if c { ${act} }\n" } else { "    ${act}\n" }
+        if !view_after {
+            return """
+fn t(mut xs: std.Vec<str>, c: bool) -> u64 {
+    std.Vec.push<str>(mut xs, mk_long())
+    let v: view str = xs.items[0u64]
+    let n: u64 = v.len
+${act_stmt}    n + std.Vec.len<str>(xs)
+}
+"""
+        }
         let ret = if ret_view { "view str" } else { "u64" }
         let tail = if ret_view { "v" } else { "v.len + std.Vec.len<str>(xs)" }
         return """
@@ -407,6 +428,17 @@ ${act_stmt}    ${tail}
             "b = std.buf_new<u64>()",
         ])
         let act_stmt = if conditional { "    if c { ${act} }\n" } else { "    ${act}\n" }
+        if !view_after {
+            return """
+fn t(c: bool) -> u64 {
+    let b = std.buf_new<u64>()
+    std.buf_push<u64>(mut b, 1u64)
+    let sl: [u64] = ${slice_call}
+    let n: u64 = use_slice(sl)
+${act_stmt}    n + std.buf_len<u64>(b)
+}
+"""
+        }
         let ret = if ret_view { "[u64]" } else { "u64" }
         let tail = if ret_view { "sl" } else { "use_slice(sl) + std.buf_len<u64>(b)" }
         return """
@@ -424,6 +456,16 @@ ${act_stmt}    ${tail}
         "bump_str(mut row.s)",
     ])
     let use_loop = osf_bool(mut r)
+    if !view_after {
+        return """
+fn t(mut row: Row) -> u64 {
+    let v: view str = row.s[0..2]
+    let n: u64 = v.len
+    ${act}
+    n + row.n
+}
+"""
+    }
     if use_loop {
         return """
 fn t(mut row: Row, c: bool) -> u64 {
