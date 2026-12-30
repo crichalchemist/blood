@@ -3108,3 +3108,24 @@ test "own_gen is deterministic, safe, heap-sized, and covers all four non-cdylib
     }
     assert saw_heap && saw_cb && saw_open && saw_realloc && saw_arena
 }
+
+test "export_unwind classifies ASan/UBSan, UAF, deadlock, and skipped-defer leaks distinctly" {
+    assert classify_unwind_result(false, false, 0i32, "", "OK\n") == "ok"
+    assert classify_unwind_result(true, false, 0i32, "", "") == "LOCK_DEADLOCK"
+    assert classify_unwind_result(false, false, 1i32, "ERROR: AddressSanitizer: heap-use-after-free", "") == "ASAN_UBSAN:heap-use-after-free"
+    assert classify_unwind_result(false, false, 1i32, "runtime error: signed integer overflow", "") == "ASAN_UBSAN:ubsan"
+    assert classify_unwind_result(false, false, 41i32, "", "LEAK:1\n") == "DEFER_SKIPPED_LEAK"
+    assert classify_unwind_result(false, false, 1i32, "ERROR: LeakSanitizer: detected memory leaks\nSUMMARY: AddressSanitizer: 320 byte(s) leaked", "") == "DEFER_SKIPPED_LEAK"
+    assert classify_unwind_result(false, false, 42i32, "", "UAF\n") == "UAF_AFTER_UNWIND"
+    assert classify_unwind_result(false, false, 43i32, "", "DOUBLE_FREE\n") == "DOUBLE_FREE_ON_UNWIND"
+}
+
+test "export_unwind generator emits valid @export ABI and C host harness" {
+    let fx = gen_export_unwind_fixture(5u64)
+    assert fx.blood_src.contains("@export(\"fz_step\")")
+    assert fx.blood_src.contains("linear struct")
+    assert fx.blood_src.contains("defer ")
+    assert fx.driver_c.contains("blood_cdylib_last_trap()")
+    assert fx.driver_c.contains("alarm(5)")
+    assert fx.blood_src == gen_export_unwind_fixture(5u64).blood_src
+}

@@ -1,0 +1,610 @@
+/// Tier 3 `@export` / `RtMode.Library` trap-recovery harness.
+///
+/// Builds isolated cdylib packages with `blood build --emit cdylib --emit-header`, links a
+/// generated C11 host driver with `clang -fsanitize=address,undefined -Wl,-rpath,<dir>`, and runs
+/// odd-trap / even-probe sequences under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1` to catch
+/// post-unwind memory corruption, deadlocks, and skipped `defer` cleanup.
+namespace diff_fuzz;
+
+priv const FZ_COUNTER_C: str = "#include <stdatomic.h>\n#include <stdint.h>\nstatic _Atomic int64_t fz_g_live = 0;\nint64_t fz_c_inc(void) { return atomic_fetch_add(&fz_g_live, 1) + 1; }\nint64_t fz_c_dec(void) { return atomic_fetch_sub(&fz_g_live, 1) - 1; }\nint64_t fz_c_get(void) { return atomic_load(&fz_g_live); }\n"
+
+priv const FZ_PACKAGE_BLOOD: str = "Package {\n    name: \"app\"\n    src: \"src\"\n    ffi: Ffi {\n        symbols: [\"fz_*\"]\n        common: Link { c_sources: [\"counter.c\"] }\n    }\n}\n"
+
+priv const FZ_POISONED_SENTINEL: str = "0xDEAD_BEEFu64"
+
+pub struct UnwindFixture {
+    pub blood_src: str,
+    pub driver_c: str,
+    pub zone: str,
+}
+
+priv struct UnwindProcResult {
+    priv timed_out: bool,
+    priv is_signal: bool,
+    priv code: i32,
+    priv stdout: str,
+    priv stderr: str,
+}
+
+@derive(std.Json)
+priv struct UnwindFinding {
+    priv seed: u64,
+    priv zone: str,
+    priv verdict: str,
+    priv dir: str,
+}
+
+@derive(std.Json)
+priv struct UnwindSummary {
+    priv calibrated: bool,
+    priv total: u64,
+    priv ok: u64,
+    priv defer_skipped_leaks: u64,
+    priv serious_hits: u64,
+    priv build_errors: u64,
+    priv unique_verdicts: Vec<str>,
+    priv findings: Vec<UnwindFinding>,
+    priv repro_dir: str,
+}
+
+/// Classifies a cdylib C-host run into one canonical recovery verdict.
+pub fn classify_unwind_result(timed_out: bool, is_signal: bool, code: i32, stderr: str, stdout: str) -> str {
+    if timed_out || (is_signal && code == 14i32) {
+        return "LOCK_DEADLOCK"
+    }
+    let has_asan_err = stderr.contains("ERROR: AddressSanitizer: ")
+        || (stderr.contains("AddressSanitizer: ") && !stderr.contains("LeakSanitizer:"))
+    if has_asan_err {
+        let tag = extract_crash_tag(stderr)
+        let tok = if tag.starts_with("asan_") && tag.len() > 5u64 {
+            tag[5u64..tag.len()].clone()
+        } else {
+            "asan"
+        }
+        return "ASAN_UBSAN:${tok}"
+    }
+    if stderr.contains("UndefinedBehaviorSanitizer") || stderr.contains("runtime error:") {
+        return "ASAN_UBSAN:ubsan"
+    }
+    if stdout.contains("DOUBLE_FREE") || code == 43i32 {
+        return "DOUBLE_FREE_ON_UNWIND"
+    }
+    if stdout.contains("UAF") || code == 42i32 {
+        return "UAF_AFTER_UNWIND"
+    }
+    if stdout.contains("LEAK:") || code == 41i32 || stderr.contains("ERROR: LeakSanitizer:") {
+        return "DEFER_SKIPPED_LEAK"
+    }
+    if is_signal || code != 0i32 {
+        return "CRASH_AFTER_UNWIND"
+    }
+    "ok"
+}
+
+priv fn emit_blood_preamble(mut out: str, include_requires: bool) {
+    out.push("namespace app;\n\n")
+    out.push("priv extern service FzCount {\n")
+    out.push("    fn inc() -> i64 = \"fz_c_inc\"\n")
+    out.push("    fn dec() -> i64 = \"fz_c_dec\"\n")
+    out.push("    fn get() -> i64 = \"fz_c_get\"\n")
+    out.push("}\n\n")
+    out.push("linear struct FzHandle { priv id: u64 }\n\n")
+    out.push("priv fn fz_close_handle(move h: FzHandle) needs { FzCount } {\n")
+    out.push("    let FzHandle { id } = move h\n")
+    out.push("    let _ = id\n")
+    out.push("    let _ = FzCount.dec()\n")
+    out.push("}\n\n")
+    out.push("@export(\"fz_live_handles\")\n")
+    out.push("pub fn fz_live_handles() -> i64 {\n")
+    out.push("    provide { FzCount } { FzCount.get() }\n")
+    out.push("}\n\n")
+    out.push("priv fn fz_heap_str(tag: str, extra: u64) -> str {\n")
+    out.push("    let s = std.text.concat(\"${OWN_HEAP_PREFIX}\", tag)\n")
+    out.push("    for i in 0u64..extra {\n")
+    out.push("        s.push(if (i & 1u64) == 0u64 { \"x\" } else { \"y\" })\n")
+    out.push("    }\n")
+    out.push("    s\n")
+    out.push("}\n\n")
+    out.push("priv fn fz_checksum(buf: [u8], s: str) -> u64 {\n")
+    out.push("    let h: u64 = 14695981039346656037u64\n")
+    out.push("    for i in 0u64..buf.len {\n")
+    out.push("        h = (h ^ buf[i].to_u64()).wrapping_mul(1099511628211u64)\n")
+    out.push("    }\n")
+    out.push("    for i in 0u64..s.len {\n")
+    out.push("        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)\n")
+    out.push("    }\n")
+    out.push("    if h == 0u64 { 1u64 } else { h }\n")
+    out.push("}\n\n")
+    if include_requires {
+        out.push("priv fn fz_require_even(mode: u64) -> u64 requires (mode & 1u64) == 0u64 {\n")
+        out.push("    mode\n")
+        out.push("}\n\n")
+    }
+}
+
+priv fn emit_trap_stmt(mut out: str, trap_kind: u64) {
+    if trap_kind == 0u64 {
+        out.push("        assert false\n")
+    } else if trap_kind == 1u64 {
+        out.push("        let xs: [u64; 4] = [10u64, 20u64, 30u64, 40u64]\n")
+        out.push("        let idx: u64 = 9u64\n")
+        out.push("        return xs[idx]\n")
+    } else {
+        out.push("        return fz_require_even(mode)\n")
+    }
+}
+
+priv fn emit_driver_header(mut c: str, alarm_sec: u64) {
+    c.push("#include <stdint.h>\n")
+    c.push("#include <stdio.h>\n")
+    c.push("#include <unistd.h>\n")
+    c.push("#include \"app.h\"\n\n")
+    c.push("extern int32_t blood_cdylib_last_trap(void);\n")
+    c.push("extern int32_t blood_last_trap_code(void);\n\n")
+    c.push("int main(void) {\n")
+    c.push("    alarm(${alarm_sec});\n")
+}
+
+/// Generates a deterministic `@export` trap-recovery fixture varying handle/defer, heap buffers
+/// (>40 bytes), trap kinds (`assert false`, out-of-bounds read, `requires`), and mutex-across-trap.
+pub fn gen_export_unwind_fixture(seed: u64) -> UnwindFixture {
+    let r = rng_new(seed ^ 0x9E37_79B9_7F4A_7C15u64)
+    let variant = rng_below(mut r, 4u64)
+    let iters = rng_range(mut r, 2u64, 5u64)
+    let payload_len = rng_range(mut r, 48u64, 128u64)
+    let extra_str = rng_range(mut r, 8u64, 48u64)
+    let trap_kind = if variant == 1u64 {
+        1u64
+    } else if variant == 2u64 {
+        2u64
+    } else {
+        rng_below(mut r, 3u64)
+    }
+    let use_mutex = variant == 3u64
+    let zone = if variant == 0u64 {
+        "linear-defer"
+    } else if variant == 1u64 {
+        "heap-oob"
+    } else if variant == 2u64 {
+        "requires-contract"
+    } else {
+        "mutex-across-trap"
+    }
+
+    let b = ""
+    emit_blood_preamble(mut b, trap_kind == 2u64)
+    b.push("priv fn fz_step_inner(mode: u64) -> u64 needs { FzCount } {\n")
+    b.push("    let h = FzHandle { id: FzCount.inc().to_u64() }\n")
+    b.push("    defer fz_close_handle(move h)\n")
+    b.push("    let buf: Vec<u8> = Vec.with_capacity(${payload_len}u64)\n")
+    b.push("    for i in 0u64..${payload_len}u64 {\n")
+    b.push("        buf.push(((i.wrapping_mul(13u64) ^ mode ^ ${seed & 0xFFu64}u64) & 0xFFu64).to_u8())\n")
+    b.push("    }\n")
+    b.push("    let label = fz_heap_str(\"unwind-${seed}\", ${extra_str}u64)\n")
+    b.push("    if (mode & 1u64) != 0u64 {\n")
+    emit_trap_stmt(mut b, trap_kind)
+    b.push("    }\n")
+    b.push("    fz_checksum(buf.view_of(), label)\n")
+    b.push("}\n\n")
+    b.push("@export(\"fz_step\")\n")
+    b.push("pub fn fz_step(mode: u64) -> u64 {\n")
+    b.push("    provide { FzCount } { fz_step_inner(mode) }\n")
+    b.push("}\n")
+
+    if use_mutex {
+        b.push("\n@export(\"fz_mutex_new\")\n")
+        b.push("pub fn fz_mutex_new() -> u64 {\n")
+        b.push("    let buf: Vec<u8> = Vec.with_capacity(${payload_len}u64)\n")
+        b.push("    for i in 0u64..${payload_len}u64 {\n")
+        b.push("        buf.push((i & 0xFFu64).to_u8())\n")
+        b.push("    }\n")
+        b.push("    let m = std.sync.Mutex.new<Vec<u8>>(move buf)\n")
+        b.push("    match std.hot.try_box_new_shared<std.sync.Mutex<Vec<u8>>>(move m) {\n")
+        b.push("        .Ok(h) => h\n")
+        b.push("        .Err(m_back) => {\n")
+        b.push("            let _ = std.sync.Mutex.into_inner<Vec<u8>>(move m_back)\n")
+        b.push("            0u64\n")
+        b.push("        }\n")
+        b.push("    }\n")
+        b.push("}\n\n")
+        b.push("priv fn fz_mutex_inner(mh: u64, mode: u64) -> u64 needs { FzCount } {\n")
+        b.push("    let h = FzHandle { id: FzCount.inc().to_u64() }\n")
+        b.push("    defer fz_close_handle(move h)\n")
+        b.push("    let label = fz_heap_str(\"mtx-${seed}\", ${extra_str}u64)\n")
+        b.push("    let out = std.hot.try_with_box<std.sync.Mutex<Vec<u8>>, u64>(mh, |m: std.sync.Mutex<Vec<u8>>| -> u64 {\n")
+        b.push("        if (mode & 1u64) == 0u64 && m.is_poisoned() {\n")
+        b.push("            return ${FZ_POISONED_SENTINEL}\n")
+        b.push("        }\n")
+        b.push("        m.with(|mut buf: Vec<u8>| -> u64 {\n")
+        b.push("            buf.push((mode & 0xFFu64).to_u8())\n")
+        b.push("            if (mode & 1u64) != 0u64 {\n")
+        emit_trap_stmt(mut b, trap_kind)
+        b.push("            }\n")
+        b.push("            fz_checksum(buf.view_of(), label)\n")
+        b.push("        })\n")
+        b.push("    })\n")
+        b.push("    out ?? ${FZ_POISONED_SENTINEL}\n")
+        b.push("}\n\n")
+        b.push("@export(\"fz_mutex_step\")\n")
+        b.push("pub fn fz_mutex_step(mh: u64, mode: u64) -> u64 {\n")
+        b.push("    provide { FzCount } { fz_mutex_inner(mh, mode) }\n")
+        b.push("}\n\n")
+        b.push("@export(\"fz_mutex_drop\")\n")
+        b.push("pub fn fz_mutex_drop(mh: u64) -> u64 {\n")
+        b.push("    match std.hot.try_box_into_inner<std.sync.Mutex<Vec<u8>>>(mh) {\n")
+        b.push("        .Some(m) => {\n")
+        b.push("            let _ = std.sync.Mutex.into_inner<Vec<u8>>(move m)\n")
+        b.push("            1u64\n")
+        b.push("        }\n")
+        b.push("        .None => 0u64\n")
+        b.push("    }\n")
+        b.push("}\n")
+    }
+
+    let c = ""
+    emit_driver_header(mut c, 5u64)
+    c.push("    if (blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 10;\n")
+    c.push("    uint64_t ok0 = fz_step(0);\n")
+    c.push("    if (ok0 == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 11;\n")
+    c.push("    int64_t max_live = fz_live_handles();\n")
+    c.push("    for (int i = 0; i < ${iters}; i++) {\n")
+    c.push("        uint64_t t = fz_step(1);\n")
+    c.push("        if (t != 0 || blood_cdylib_last_trap() != 1 || blood_last_trap_code() == 0) return 14;\n")
+    c.push("        int64_t live = fz_live_handles();\n")
+    c.push("        if (live > max_live) max_live = live;\n")
+    c.push("        uint64_t p = fz_step(0);\n")
+    c.push("        if (p == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 15;\n")
+    if use_mutex {
+        c.push("        uint64_t mh = fz_mutex_new();\n")
+        c.push("        if (mh == 0) return 12;\n")
+        c.push("        uint64_t m0 = fz_mutex_step(mh, 0);\n")
+        c.push("        if (m0 == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 13;\n")
+        c.push("        uint64_t mt = fz_mutex_step(mh, 1);\n")
+        c.push("        if (mt != 0 || blood_cdylib_last_trap() != 1 || blood_last_trap_code() == 0) return 16;\n")
+        c.push("        int64_t mlive = fz_live_handles();\n")
+        c.push("        if (mlive > max_live) max_live = mlive;\n")
+        c.push("        uint64_t mp = fz_mutex_step(mh, 0);\n")
+        c.push("        if (mp == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 17;\n")
+        c.push("        (void)fz_mutex_drop(mh);\n")
+    }
+    c.push("    }\n")
+    c.push("    if (max_live > 0) {\n")
+    c.push("        printf(\"LEAK:%lld\\n\", (long long)max_live);\n")
+    c.push("        fflush(stdout);\n")
+    c.push("        return 41;\n")
+    c.push("    }\n")
+    c.push("    puts(\"OK\");\n")
+    c.push("    fflush(stdout);\n")
+    c.push("    return 0;\n")
+    c.push("}\n")
+    UnwindFixture { blood_src: b, driver_c: c, zone }
+}
+
+/// Calibration fixture with no traps; must classify as `"ok"`.
+pub fn calibration_clean_fixture() -> UnwindFixture {
+    let b = ""
+    emit_blood_preamble(mut b, false)
+    b.push("priv fn fz_step_inner(mode: u64) -> u64 needs { FzCount } {\n")
+    b.push("    let h = FzHandle { id: FzCount.inc().to_u64() }\n")
+    b.push("    defer fz_close_handle(move h)\n")
+    b.push("    let buf: Vec<u8> = Vec.with_capacity(64u64)\n")
+    b.push("    for i in 0u64..64u64 { buf.push(((i ^ mode) & 0xFFu64).to_u8()) }\n")
+    b.push("    let label = fz_heap_str(\"clean\", 16u64)\n")
+    b.push("    fz_checksum(buf.view_of(), label)\n")
+    b.push("}\n\n")
+    b.push("@export(\"fz_step\")\n")
+    b.push("pub fn fz_step(mode: u64) -> u64 {\n")
+    b.push("    provide { FzCount } { fz_step_inner(mode) }\n")
+    b.push("}\n")
+
+    let c = ""
+    emit_driver_header(mut c, 5u64)
+    c.push("    uint64_t r = fz_step(0);\n")
+    c.push("    if (r == 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 11;\n")
+    c.push("    int64_t live = fz_live_handles();\n")
+    c.push("    if (live > 0) {\n")
+    c.push("        printf(\"LEAK:%lld\\n\", (long long)live);\n")
+    c.push("        return 41;\n")
+    c.push("    }\n")
+    c.push("    puts(\"OK\");\n")
+    c.push("    return 0;\n")
+    c.push("}\n")
+    UnwindFixture { blood_src: b, driver_c: c, zone: "calibration-clean" }
+}
+
+/// Calibration fixture whose trap skips a `defer` decrement; must classify as `"DEFER_SKIPPED_LEAK"`.
+pub fn calibration_leak_fixture() -> UnwindFixture {
+    let b = ""
+    emit_blood_preamble(mut b, false)
+    b.push("priv fn fz_step_inner(mode: u64) -> u64 needs { FzCount } {\n")
+    b.push("    let h = FzHandle { id: FzCount.inc().to_u64() }\n")
+    b.push("    defer fz_close_handle(move h)\n")
+    b.push("    if (mode & 1u64) != 0u64 {\n")
+    b.push("        assert false\n")
+    b.push("    }\n")
+    b.push("    42u64\n")
+    b.push("}\n\n")
+    b.push("@export(\"fz_step\")\n")
+    b.push("pub fn fz_step(mode: u64) -> u64 {\n")
+    b.push("    provide { FzCount } { fz_step_inner(mode) }\n")
+    b.push("}\n")
+
+    let c = ""
+    emit_driver_header(mut c, 5u64)
+    c.push("    if (fz_step(0) != 42 || blood_cdylib_last_trap() != 0) return 11;\n")
+    c.push("    if (fz_live_handles() != 0) return 12;\n")
+    c.push("    if (fz_step(1) != 0 || blood_cdylib_last_trap() != 1 || blood_last_trap_code() == 0) return 13;\n")
+    c.push("    int64_t live = fz_live_handles();\n")
+    c.push("    if (live > 0) {\n")
+    c.push("        printf(\"LEAK:%lld\\n\", (long long)live);\n")
+    c.push("        return 41;\n")
+    c.push("    }\n")
+    c.push("    puts(\"OK\");\n")
+    c.push("    return 0;\n")
+    c.push("}\n")
+    UnwindFixture { blood_src: b, driver_c: c, zone: "calibration-leak" }
+}
+
+/// Calibration fixture whose C driver spins past `alarm(1)`; must classify as `"LOCK_DEADLOCK"`.
+pub fn calibration_hang_fixture() -> UnwindFixture {
+    let b = ""
+    emit_blood_preamble(mut b, false)
+    b.push("@export(\"fz_step\")\n")
+    b.push("pub fn fz_step(mode: u64) -> u64 {\n")
+    b.push("    mode.wrapping_add(1u64)\n")
+    b.push("}\n")
+
+    let c = ""
+    emit_driver_header(mut c, 1u64)
+    c.push("    if (fz_step(0) != 1 || blood_cdylib_last_trap() != 0) return 11;\n")
+    c.push("    volatile uint64_t spin = 0;\n")
+    c.push("    while (1) { spin++; }\n")
+    c.push("    return 0;\n")
+    c.push("}\n")
+    UnwindFixture { blood_src: b, driver_c: c, zone: "calibration-hang" }
+}
+
+priv fn run_unwind_cmd(
+    program: str,
+    args: [str],
+    workdir: str,
+    timeout_sec: u64,
+) -> UnwindProcResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    if workdir.len() > 0u64 {
+        std.sys.in_dir(mut cmd, workdir)
+    }
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let clamped = clamp_wall_sec(timeout_sec)
+    std.sys.timeout(mut cmd, clamped * 1_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return UnwindProcResult { timed_out: true, is_signal: false, code: 0i32, stdout: "", stderr: "timed out after ${clamped}s" }
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if out.timed_out {
+        return UnwindProcResult { timed_out: true, is_signal: false, code: 0i32, stdout: out.stdout, stderr: out.stderr }
+    }
+    let (is_signal, code): (bool, i32) = match out.status {
+        .Code { code: c } => (false, c.to_i32())
+        .Signal { number: n } => (true, n.to_i32())
+        .Unknown => (false, -1i32)
+    }
+    UnwindProcResult { timed_out: false, is_signal, code, stdout: out.stdout, stderr: out.stderr }
+}
+
+priv fn detect_blood_version(compiler: str) -> str needs { std.sys.Process } {
+    let res = try {
+        run_unwind_cmd(compiler, ["--version"], "", 10u64)?
+    } catch {
+        std.sys.IoError => return "unknown"
+    }
+    let lines = std.text.lines(res.stdout)
+    if lines.len() > 0u64 && lines[0u64].trim().len() > 0u64 {
+        lines[0u64].trim().clone()
+    } else {
+        "unknown"
+    }
+}
+
+priv fn detect_os_arch() -> str {
+    let os = match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "macos"
+        .Windows => "windows"
+        _ => "unknown"
+    }
+    let arch = match std.os.host_arch_raw() {
+        .Some(.X86_64) => "x86_64"
+        .Some(.Aarch64) => "aarch64"
+        .None => "unknown"
+    }
+    "${os} ${arch}"
+}
+
+priv fn build_and_run_fixture(
+    compiler: str,
+    c_compiler: str,
+    work_dir: str,
+    fx: UnwindFixture,
+    timeout_sec: u64,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(work_dir)?
+    let pkg_dir = std.path.join(work_dir, "pkg")
+    let src_dir = std.path.join(pkg_dir, "src")
+    let out_dir = std.path.join(work_dir, "out")
+    let db = std.path.join(work_dir, "db")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.write_text(std.path.join(pkg_dir, "package.blood"), FZ_PACKAGE_BLOOD)?
+    std.sys.write_text(std.path.join(pkg_dir, "counter.c"), FZ_COUNTER_C)?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), fx.blood_src)?
+
+    let lib_name = cdylib_name("app")
+    let lib_path = std.path.join(out_dir, lib_name)
+    let hdr_path = std.path.join(out_dir, "app.h")
+    let build_args: Vec<str> = [
+        "BLOOD_RT_SCRUB=1",
+        "BLOOD_RT_NOCACHE=1",
+        compiler.clone(),
+        "--db",
+        db.clone(),
+        "build",
+        "--emit",
+        "cdylib",
+        "--emit-header",
+        hdr_path,
+        "-o",
+        lib_path.clone(),
+        "app",
+    ]
+    let built = run_unwind_cmd("env", build_args.view_of(), pkg_dir, timeout_sec)?
+    if built.timed_out || built.is_signal || built.code != 0i32 {
+        return ("BUILD_ERROR", built.stdout, built.stderr)
+    }
+
+    let drv_c = std.path.join(work_dir, "driver.c")
+    let drv_bin = std.path.join(work_dir, "driver${std.os.EXE_SUFFIX}")
+    std.sys.write_text(drv_c, fx.driver_c)?
+    let cc_args: Vec<str> = [
+        "-std=c11",
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-I${out_dir}",
+        drv_c,
+        lib_path,
+        "-Wl,-rpath,${out_dir}",
+        "-o",
+        drv_bin.clone(),
+    ]
+    let cc = run_unwind_cmd(c_compiler, cc_args.view_of(), work_dir, timeout_sec)?
+    if cc.timed_out || cc.is_signal || cc.code != 0i32 {
+        return ("CC_ERROR", cc.stdout, cc.stderr)
+    }
+
+    let run_timeout = if timeout_sec < 15u64 { timeout_sec } else { 15u64 }
+    let run_args: Vec<str> = ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", drv_bin]
+    let ran = run_unwind_cmd("env", run_args.view_of(), work_dir, run_timeout)?
+    let verdict = classify_unwind_result(ran.timed_out, ran.is_signal, ran.code, ran.stderr, ran.stdout)
+    (verdict, ran.stdout, ran.stderr)
+}
+
+priv fn is_serious_verdict(verdict: str) -> bool {
+    verdict != "ok" && verdict != "DEFER_SKIPPED_LEAK"
+}
+
+priv fn render_unwind_summary(s: UnwindSummary) -> str {
+    let out = "diff-fuzz --export-unwind: calibrated=${s.calibrated} total=${s.total} ok=${s.ok} defer_skipped_leaks=${s.defer_skipped_leaks} serious_hits=${s.serious_hits} build_errors=${s.build_errors} unique=${s.unique_verdicts.len()}\n"
+    for f in s.findings {
+        out.push("  finding seed=${f.seed} zone=${f.zone} verdict=${f.verdict} dir=${f.dir}\n")
+    }
+    out
+}
+
+/// Runs the three calibration fixtures (failing loud with exit `2` on mismatch), then executes
+/// seeded `@export` cdylib trap-recovery fixtures under ASan/UBSan and `BLOOD_RT_SCRUB=1`.
+pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let seeds = build_seed_list(opts)?
+        let timeout_sec = resolve_timeout_sec(opts.timeout, 60u64)?
+        let compiler_bin = std.sys.which(opts.compiler, .BinaryOnly) ?? fail Problem { message: "cannot find compiler: ${opts.compiler}" }
+        let compiler = std.path.resolve(compiler_bin)?
+        let c_compiler = detect_c_compiler()
+        if c_compiler.len() == 0u64 {
+            fail Problem { message: "no C compiler (clang/cc/gcc) found on PATH" }
+        }
+        let tmp = std.r#test.TempDir.with_prefix("blood-export-unwind")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let scratch = tmp.path()
+
+        let cal_specs: [(UnwindFixture, str); 3] = [
+            (calibration_clean_fixture(), "ok"),
+            (calibration_leak_fixture(), "DEFER_SKIPPED_LEAK"),
+            (calibration_hang_fixture(), "LOCK_DEADLOCK"),
+        ]
+        for (fx, expected) in cal_specs {
+            let cal_dir = std.path.join(scratch, "cal_${fx.zone}")
+            let (got, stdout, stderr) = build_and_run_fixture(compiler, c_compiler, cal_dir, fx, timeout_sec)?
+            if got != expected {
+                std.sys.Stdio.eprintln("diff-fuzz --export-unwind: calibration ${fx.zone} failed: expected ${expected}, got ${got}\nstdout: ${stdout}\nstderr: ${stderr}")
+                return 2u8
+            }
+        }
+
+        let blood_ver = detect_blood_version(compiler)
+        let os_arch = detect_os_arch()
+        let repro_dir = opts.out.trim().clone()
+        let summary = UnwindSummary {
+            calibrated: true,
+            total: seeds.len(),
+            ok: 0u64,
+            defer_skipped_leaks: 0u64,
+            serious_hits: 0u64,
+            build_errors: 0u64,
+            unique_verdicts: [],
+            findings: [],
+            repro_dir: "",
+        }
+        let work_dir = std.path.join(scratch, "run")
+        for seed in seeds {
+            let fx = gen_export_unwind_fixture(seed)
+            let zone = fx.zone.clone()
+            let blood_src = fx.blood_src.clone()
+            let driver_c = fx.driver_c.clone()
+            let (verdict, stdout, stderr) = build_and_run_fixture(compiler, c_compiler, work_dir, fx, timeout_sec)?
+            if verdict == "ok" {
+                summary.ok += 1u64
+                continue
+            }
+            if verdict == "BUILD_ERROR" || verdict == "CC_ERROR" {
+                summary.build_errors += 1u64
+            } else if verdict == "DEFER_SKIPPED_LEAK" {
+                summary.defer_skipped_leaks += 1u64
+            } else if is_serious_verdict(verdict) {
+                summary.serious_hits += 1u64
+            }
+            if summary.unique_verdicts.contains(verdict) {
+                continue
+            }
+            summary.unique_verdicts.push(verdict.clone())
+            let dest = ensure_repro_dir(mut repro_dir)?
+            summary.repro_dir = dest.clone()
+            let seed_dir = std.path.join(dest, "unwind-seed-${seed}")
+            std.sys.Fs.make_dir_all(seed_dir)?
+            std.sys.write_text(std.path.join(seed_dir, "repro.blood"), blood_src)?
+            std.sys.write_text(std.path.join(seed_dir, "driver.c"), driver_c)?
+            std.sys.write_text(std.path.join(seed_dir, "counter.c"), FZ_COUNTER_C)?
+            let lines = count_lines(blood_src)
+            let lib_name = cdylib_name("app")
+            let repro_cmd = "${compiler} build --emit cdylib --emit-header app.h -o ${lib_name} app && ${c_compiler} -std=c11 -fsanitize=address,undefined -Wl,-rpath,. driver.c ${lib_name} -o driver && BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./driver"
+            let observed = "${verdict} (stdout=${first_line_trim(stdout)}, stderr=${first_line_trim(stderr)})"
+            let _adv = save_advisory(seed_dir, seed, verdict, blood_ver, "unknown", os_arch, repro_cmd, observed, lines, lines)?
+            summary.findings.push(UnwindFinding { seed, zone, verdict, dir: seed_dir })
+        }
+
+        let text = if opts.json {
+            let j = std.json.encode(summary)
+            j.push("\n")
+            j
+        } else {
+            render_unwind_summary(summary)
+        }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Stdio.write_out(bytes.view_of())?
+        if summary.serious_hits > 0u64 || summary.defer_skipped_leaks > 0u64 || summary.build_errors > 0u64 {
+            1u8
+        } else {
+            0u8
+        }
+    } catch {
+        Problem { message } => { std.sys.Stdio.eprintln("diff-fuzz --export-unwind: ${message}"); 2u8 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("diff-fuzz --export-unwind: ${path}: ${kind}"); 2u8 }
+    }
+}
