@@ -1685,7 +1685,7 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
     push_freestanding_alloc_globals(mut def_alloc, pages)
     assert def_alloc.contains("@__blood_wasm_errno = private thread_local global i32 0, align 4\n")
     let ie_alloc: str = ""
-    push_freestanding_alloc_globals(mut ie_alloc, pages, "thread_local(initialexec)")
+    push_freestanding_alloc_globals(mut ie_alloc, pages, .ThreadLocal, "thread_local(initialexec)")
     assert ie_alloc.contains("@__blood_wasm_errno = private thread_local(initialexec) global i32 0, align 4\n")
 
     for (target, mode, want_tls) in [

@@ -25,6 +25,7 @@ pub struct LinkReceipt {
 pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     let started_ns = std.rt.monotonic_ns()
     let target = plan.target
+    if target.is_bare_x64() { return link_bare_x64_objects(plan, inputs, started_ns)? }
     let raw_cc = cc_path.clone()
     let resolved_cc = cc_resolve_for_target(cc_path, target)
     // The plan's LTO and PGO switches come from the compile's identity (`link_package`); here they
@@ -38,6 +39,45 @@ pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> Li
     let pid: i32 = std.os.current_pid().to_i32()
     let nonce: u64 = link_scratch_nonce(pid, effective.out_path)
     link_objects_with_raw_nonce(effective, inputs, raw_cc, resolved_cc, pid, nonce, started_ns)?
+}
+
+/// Link a freestanding bare-metal x86-64 image directly with `ld.lld -nostdlib`: no C runtime,
+/// no host libc, no startup files. The caller supplies the linker script through
+/// `BLOOD_BARE_LINKER_SCRIPT`, so the higher-half layout stays in the project rather than here.
+priv fn link_bare_x64_objects(plan: LinkPlan, inputs: LinkInputs, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let script = std.text.trim(env_text("BLOOD_BARE_LINKER_SCRIPT"))
+    if script == "" {
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 2u32,
+            stderr: "bare-x64 link requires BLOOD_BARE_LINKER_SCRIPT=<path-to-linker-script>",
+        }
+    }
+    let objects = plan.objects.clone()
+    for o in inputs.native_objs { objects.push(o.clone()) }
+    if objects.len() == 0u64 {
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 2u32,
+            stderr: "bare-x64 link has no object files",
+        }
+    }
+    ensure_parent_dir(plan.out_path)?
+    let cmd = std.sys.command("ld.lld")
+    std.sys.arg(mut cmd, "-nostdlib")
+    std.sys.arg(mut cmd, "-T")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, plan.out_path)
+    for o in objects { std.sys.arg(mut cmd, o) }
+    for d in inputs.lib_dirs { std.sys.arg(mut cmd, "-L$d") }
+    for l in inputs.libs { std.sys.arg(mut cmd, "-l$l") }
+    run_link_command(cmd, plan.target, plan.out_path)?
+    LinkReceipt {
+        bin_path: plan.out_path.clone(),
+        objects: plan.objects.len() + inputs.native_objs.len(),
+        link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000u64,
+    }
 }
 
 priv linear struct LinkScratchLease {

@@ -61,6 +61,18 @@ test "emit_bare_x64_rt_ir rejects hosted targets and Shared mode" {
     }
 }
 
+test "write_unit_runtime routes x86_64-unknown-none to the bare-x64 freestanding runtime" {
+    provide { std.os.Libc } {
+        let ir = unit_rt_ir(fx_input(RtMode.Program))?
+        assert ir.contains("target triple = \"x86_64-unknown-none\"")
+        assert ir.contains("\"noredzone\"")
+        assert ir.contains("!\"CodeModel\"")
+        assert !ir.contains("\"probe-stack\"")
+        assert !ir.contains("Shared per-unit runtime")
+        assert try { let _ = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 0, unchecked_bounds: false, mode: RtMode.Program })?; true } catch { _ => false }
+    }
+}
+
 test "FreestandingTlsMode PlainGlobals omits thread_local while ThreadLocal keeps it" {
     let pages = wasm_linear_memory_page_source()
     let threaded: str = ""
