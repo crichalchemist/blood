@@ -659,6 +659,7 @@ pub fn rt_sig(sym: str) -> Option<RtSig> {
 /// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. COFF
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
+    if target is LlvmTarget.X86_64None { return "" }
     if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
     match mode {
         RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"
@@ -741,6 +742,7 @@ pub fn rt_decl_emit_key(row: UnitRtDecl) -> str {
 /// either `call ptr @__blood_tls_addr_<stem>()` (Mach-O `RtMode.Shared`) or
 /// `call ptr @llvm.threadlocal.address.p0(ptr <sym>)`.
 pub fn rt_tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
+    if target is LlvmTarget.X86_64None { return "getelementptr inbounds i8, ptr $sym, i64 0" }
     if rt_tls_uses_accessor(mode, target) {
         "call ptr ${rt_tls_accessor_sym(sym)}()"
     } else {

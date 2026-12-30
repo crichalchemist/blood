@@ -37,6 +37,56 @@ fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: Freestanding
     out.push("@__blood_last_trap = internal global { i32, i32, ptr, i32 } zeroinitializer, align 8\n")
     out.push("@__blood_wasm_bump = internal global i64 0, align 8\n")
     out.push("@__blood_wasm_errno = private global i32 0, align 4\n")
+    out.push("@__blood_heap_allocs = ${link}global i64 0, align 8\n")
+    out.push("@__blood_heap_bytes = ${link}global i64 0, align 8\n")
+    out.push("@__blood_heap_deadline = ${link}global i64 -1, align 8\n")
+    out.push("@__blood_buffer_copies = ${link}global i64 0, align 8\n")
+    out.push("@__blood_copy_deadline = ${link}global i64 -1, align 8\n")
+    out.push("@__blood_buf_empty = ${link}global [8 x i8] zeroinitializer, align 64\n")
+    out.push("@.arg_err_fmt = ${link}constant [26 x i8] zeroinitializer, align 1\n")
+    out.push("@.arg_cnt_msg = ${link}constant [25 x i8] zeroinitializer, align 1\n")
+    out.push("@.arg_parse_msg = ${link}constant [27 x i8] zeroinitializer, align 1\n")
+    out.push("@.str_true = ${link}constant [5 x i8] zeroinitializer, align 1\n")
+    out.push("@.str_false = ${link}constant [6 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_miss_fmt = ${link}constant [48 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_prop_fmt = ${link}constant [44 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_u64 = ${link}constant [5 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_i64 = ${link}constant [5 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_e8 = ${link}constant [5 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_e16 = ${link}constant [6 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_nan = ${link}constant [4 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_inf = ${link}constant [4 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_ninf = ${link}constant [5 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_z = ${link}constant [4 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_v_nz = ${link}constant [5 x i8] zeroinitializer, align 1\n")
+    out.push("@.chk_opaque = ${link}constant [18 x i8] zeroinitializer, align 1\n")
+    out.push("@.fail_head = ${link}constant [16 x i8] zeroinitializer, align 1\n")
+    out.push("@__blood_arena_base = ${link}global ptr null, align 8\n")
+    out.push("@__blood_arena_drops = ${link}global ptr null, align 8\n")
+    out.push("@__blood_export_jmp = ${link}global ptr null, align 8\n")
+    out.push("@__blood_ctx_restore_head = ${link}global ptr null, align 8\n")
+    out.push("@__blood_stack_cap_head = ${link}global ptr null, align 8\n")
+    out.push("@__blood_export_err = ${link}global [4096 x i8] zeroinitializer, align 16\n")
+    out.push("@__blood_export_empty = ${link}constant [16 x i8] zeroinitializer, align 16\n")
+    out.push("@__blood_steps_left = ${link}global i64 -1, align 8\n")
+    out.push("@__blood_arena_wm = ${link}global i64 0, align 8\n")
+    out.push("@__blood_arena_cap = ${link}constant i64 0, align 8\n")
+    out.push("@__blood_argc = ${link}global i32 0, align 4\n")
+    out.push("@__blood_argv = ${link}global ptr null, align 8\n")
+    out.push("@__blood_environ = ${link}global ptr null, align 8\n")
+    out.push("@__blood_active_scope = ${link}global ptr null, align 8\n")
+    out.push("@__blood_trap_code = ${link}global i32 0, align 4\n")
+    out.push("@__blood_test_skip_hook = ${link}global ptr null, align 8\n")
+    out.push("@__blood_rt_tls = ${link}global [512 x i8] zeroinitializer, align 16\n")
+    out.push("@__blood_dead_head = ${link}global ptr null, align 8\n")
+    out.push("@__blood_dead_len = ${link}global i64 0, align 8\n")
+    out.push("@__blood_dead_cap = ${link}global i64 0, align 8\n")
+    out.push("@__blood_draining = ${link}global i1 false, align 1\n")
+    out.push("@__blood_dead_inline = ${link}global [64 x { ptr, i64, i64, ptr }] zeroinitializer, align 8\n")
+    out.push("@.blame_caller = ${link}constant [7 x i8] c\"caller\\00\", align 1\n")
+    out.push("@.blame_callee = ${link}constant [7 x i8] c\"callee\\00\", align 1\n")
+    out.push("@.blame_host = ${link}constant [5 x i8] c\"host\\00\", align 1\n")
+    out.push("@.str_nl = ${link}constant [2 x i8] c\"\\0A\\00\", align 1\n")
     out.push("declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)\n")
     out.push("declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n")
     out.push("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n")
@@ -131,7 +181,7 @@ fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: Freestanding
         ("entry", [
             "%total = mul i64 %count, %size",
             "%p = call ptr @__blood_bare_alloc(i64 %total, i64 16)",
-            "call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 %total, i1 false)",
+            "call void @memset(ptr %p, i32 0, i64 %total)",
             "ret ptr %p",
         ]),
     ])
@@ -151,31 +201,80 @@ fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: Freestanding
             "%np = call ptr @__blood_bare_alloc(i64 %bytes, i64 16)",
             "%less = icmp ult i64 %old, %bytes",
             "%copy_n = select i1 %less, i64 %old, i64 %bytes",
-            "call void @llvm.memcpy.p0.p0.i64(ptr %np, ptr %p, i64 %copy_n, i1 false)",
+            "call void @memcpy(ptr %np, ptr %p, i64 %copy_n)",
             "ret ptr %np",
         ]),
     ])
     out.push("\n")
     push_ir_fn(mut out, "define ${link}ptr @memcpy(ptr %dst, ptr %src, i64 %n) #0", [
         ("entry", [
-            "call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)",
-            "ret ptr %dst",
+            "%zero = icmp eq i64 %n, 0",
+            "br i1 %zero, label %done, label %loop",
         ]),
+        ("loop", [
+            "%i = phi i64 [ 0, %entry ], [ %next, %cont ]",
+            "%sp = getelementptr inbounds i8, ptr %src, i64 %i",
+            "%dp = getelementptr inbounds i8, ptr %dst, i64 %i",
+            "%v = load volatile i8, ptr %sp, align 1",
+            "store volatile i8 %v, ptr %dp, align 1",
+            "%next = add i64 %i, 1",
+            "%more = icmp ult i64 %next, %n",
+            "br i1 %more, label %cont, label %done",
+        ]),
+        ("cont", ["br label %loop"]),
+        ("done", ["ret ptr %dst"]),
     ])
     out.push("\n")
     push_ir_fn(mut out, "define ${link}ptr @memmove(ptr %dst, ptr %src, i64 %n) #0", [
         ("entry", [
-            "call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)",
-            "ret ptr %dst",
+            "%zero = icmp eq i64 %n, 0",
+            "br i1 %zero, label %done, label %check",
         ]),
+        ("check", [
+            "%before = icmp ult ptr %dst, %src",
+            "br i1 %before, label %fwd, label %back",
+        ]),
+        ("fwd", [
+            "%i = phi i64 [ 0, %check ], [ %next, %fcont ]",
+            "%sp = getelementptr inbounds i8, ptr %src, i64 %i",
+            "%dp = getelementptr inbounds i8, ptr %dst, i64 %i",
+            "%v = load volatile i8, ptr %sp, align 1",
+            "store volatile i8 %v, ptr %dp, align 1",
+            "%next = add i64 %i, 1",
+            "%more = icmp ult i64 %next, %n",
+            "br i1 %more, label %fcont, label %done",
+        ]),
+        ("fcont", ["br label %fwd"]),
+        ("back", [
+            "%j = phi i64 [ %n, %check ], [ %prev, %bcont ]",
+            "%prev = sub i64 %j, 1",
+            "%sp2 = getelementptr inbounds i8, ptr %src, i64 %prev",
+            "%dp2 = getelementptr inbounds i8, ptr %dst, i64 %prev",
+            "%v2 = load volatile i8, ptr %sp2, align 1",
+            "store volatile i8 %v2, ptr %dp2, align 1",
+            "%left = icmp ne i64 %prev, 0",
+            "br i1 %left, label %bcont, label %done",
+        ]),
+        ("bcont", ["br label %back"]),
+        ("done", ["ret ptr %dst"]),
     ])
     out.push("\n")
     push_ir_fn(mut out, "define ${link}ptr @memset(ptr %dst, i32 %c, i64 %n) #0", [
         ("entry", [
             "%byte = trunc i32 %c to i8",
-            "call void @llvm.memset.p0.i64(ptr %dst, i8 %byte, i64 %n, i1 false)",
-            "ret ptr %dst",
+            "%zero = icmp eq i64 %n, 0",
+            "br i1 %zero, label %done, label %loop",
         ]),
+        ("loop", [
+            "%i = phi i64 [ 0, %entry ], [ %next, %cont ]",
+            "%dp = getelementptr inbounds i8, ptr %dst, i64 %i",
+            "store volatile i8 %byte, ptr %dp, align 1",
+            "%next = add i64 %i, 1",
+            "%more = icmp ult i64 %next, %n",
+            "br i1 %more, label %cont, label %done",
+        ]),
+        ("cont", ["br label %loop"]),
+        ("done", ["ret ptr %dst"]),
     ])
     out.push("\n")
     push_ir_fn(mut out, "define ${link}i64 @strlen(ptr %s) #0", [
@@ -322,6 +421,124 @@ fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: Freestanding
             "unreachable",
         ]),
     ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_attach() #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_restore(i64 %wm) #0", [
+        ("entry", ["store i64 %wm, ptr @__blood_arena_wm, align 8", "ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_foreign_exit() #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_link_drop(ptr %a, i64 %b, ptr %c, i64 %d, ptr %e) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_scratch_reset() #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_leave() #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i64 @__blood_rt_state_get(i8 %slot) #0", [
+        ("entry", ["ret i64 0"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_rt_state_set(i8 %slot, i64 %val) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_rt_init() #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_rt_thread_init() #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}ptr @__blood_cell_alloc(i64 %size, i64 %align, ptr %site) #0", [
+        ("entry", ["%p = call ptr @malloc(i64 %size)", "ret ptr %p"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_cell_free(ptr %p) #0", [
+        ("entry", ["call void @free(ptr %p)", "ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_cell_drop(ptr %hdr, ptr %dispose) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_schedule_clone(ptr %a, ptr %b) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_schedule_drop(ptr %hdr, ptr %dispose) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_export_enter(ptr %frame, ptr %ctx, i64 %wm) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_export_leave(ptr %frame) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_blame(ptr %a, ptr %b, i32 %c) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @blood_rt_run_job(i64 %a, i64 %b) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_rt_write_err_escaped(ptr %a, i64 %b, ptr %c) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_unwind_write(i32 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_crash_handler(i32 %a, ptr %b, ptr %c) #0", [
+        ("entry", ["ret void"]),
+    ])
+    out.push("\n")
+    let trap_names: [str; 25] = [
+        "__blood_rt_trap", "__blood_fail_report", "__blood_trap_assertion_failed",
+        "__blood_trap_bounds", "__blood_trap_bounds_check", "__blood_trap_integer_overflow",
+        "__blood_trap_division_by_zero", "__blood_trap_shift_out_of_bounds",
+        "__blood_trap_requires_violation", "__blood_trap_ensures_violation",
+        "__blood_trap_arena_out_of_memory", "__blood_trap_step_budget_exceeded",
+        "__blood_trap_utf8_boundary", "__blood_trap_heap_budget_exceeded",
+        "__blood_trap_callback_off_thread", "__blood_trap_host_memory_limit",
+        "__blood_trap_host_depth_limit", "__blood_trap_buffer_copy_budget_exceeded",
+        "__blood_trap_host_step_limit", "__blood_trap_empty_read",
+        "__blood_trap_use_after_free", "__blood_trap_double_free",
+        "__blood_trap_change_under_view", "__blood_trap_deadlock",
+        "__blood_trap_overflow_among",
+    ]
+    for name in trap_names {
+        push_ir_fn(mut out, "define ${link}void @${name}() #1", [
+            ("entry", ["call void @llvm.trap()", "unreachable"]),
+        ])
+        out.push("\n")
+    }
+    push_ir_fn(mut out, "define ${link}i32 @__eqdf2() #0", [("entry", ["ret i32 0"])])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @__unorddf2() #0", [("entry", ["ret i32 0"])])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @__gtdf2() #0", [("entry", ["ret i32 0"])])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @__ltdf2() #0", [("entry", ["ret i32 0"])])
+    out.push("\n")
+    push_ir_fn(mut out, "define ${link}i32 @__nedf2() #0", [("entry", ["ret i32 0"])])
     out.push("\n")
     push_bare_x64_module_flags(mut out, target)
     out.push("\n${unit_attrs_for(UnitUnwind.None, target, TargetCpuAttrs {})}")
