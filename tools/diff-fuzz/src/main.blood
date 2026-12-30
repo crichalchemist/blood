@@ -12,7 +12,7 @@ priv struct Options {
     priv count: u64,
     @cli.Command(default: "", value_name: "START..END", help: "Half-open seed range overriding --seed and --count")
     priv seeds: str,
-    @cli.Command(default: "vm,llvm-dev,llvm-rel,x64", value_name: "LIST", help: "Comma-separated modes: vm,llvm-dev,llvm-rel,x64,guarded")
+    @cli.Command(default: "vm,llvm-dev,llvm-rel,x64", value_name: "LIST", help: "Comma-separated modes: vm,llvm-dev,llvm-rel,x64,guarded,asan-dev,asan-rel,scrub")
     priv modes: str,
     @cli.Command(default: "10", value_name: "K", help: "Cases packed into one batch invocation")
     priv batch: u64,
@@ -56,6 +56,10 @@ priv struct Options {
     priv replay: Option<str>,
     @cli.Command(require: "incremental", help: "List matching incremental cases and exit (requires --incremental)")
     priv list: bool,
+    @cli.Command(help: "Generate ownership-hostile safe Blood programs (Zones 1-4)")
+    priv ownership: bool,
+    @cli.Command(help: "Fuzz @export cdylib _longjmp trap recovery with clang ASan/UBSan")
+    priv export_unwind: bool,
     @cli.Command(help: "Run deterministic offline self-tests for verdict parsing, mismatch detection, and shrinking")
     priv self_test: bool,
     @cli.Command(help: "Print the final summary as JSON")
@@ -136,6 +140,115 @@ pub fn summary_exit_code(mismatched: u64, edit_mismatched: u64, compile_rejected
     }
 }
 
+pub fn should_dedup_keep(seen: [str], sig: str) -> bool {
+    for item in seen {
+        if item == sig { return false }
+    }
+    true
+}
+
+priv struct FuzzContext {
+    priv ownership: bool,
+    priv compiler_cmd: str,
+    priv blood_version: str,
+    priv commit_sha: str,
+    priv os_arch: str,
+    priv seen_sigs: Vec<str>,
+}
+
+priv fn detect_commit_sha() -> str needs { std.sys.Process } {
+    let res = try {
+        run_unwind_cmd("git", ["rev-parse", "HEAD"], "", 5u64)?
+    } catch {
+        std.sys.IoError => return "unknown"
+    }
+    if res.timed_out || res.is_signal || res.code != 0i32 {
+        return "unknown"
+    }
+    let sha = first_line_trim(res.stdout)
+    if sha.len() > 0u64 { sha } else { "unknown" }
+}
+
+priv fn detect_host_os_arch() -> str needs { std.sys.Process } {
+    let res = try {
+        run_unwind_cmd("uname", ["-sm"], "", 5u64)?
+    } catch {
+        std.sys.IoError => return detect_os_arch()
+    }
+    if res.timed_out || res.is_signal || res.code != 0i32 {
+        return detect_os_arch()
+    }
+    let info = first_line_trim(res.stdout)
+    if info.len() > 0u64 { info } else { detect_os_arch() }
+}
+
+priv fn init_fuzz_context(ownership: bool, compiler_cmd: str, driver_path: str) -> FuzzContext needs { std.sys.Process } {
+    if !ownership {
+        return FuzzContext {
+            ownership: false,
+            compiler_cmd: "",
+            blood_version: "",
+            commit_sha: "",
+            os_arch: "",
+            seen_sigs: Vec.new(),
+        }
+    }
+    FuzzContext {
+        ownership: true,
+        compiler_cmd: compiler_cmd.clone(),
+        blood_version: detect_blood_version(driver_path),
+        commit_sha: detect_commit_sha(),
+        os_arch: detect_host_os_arch(),
+        seen_sigs: Vec.new(),
+    }
+}
+
+priv fn gen_case_single(ownership: bool, seed: u64, trap_pct: u64, fork_pct: u64) -> str {
+    if ownership {
+        gen_own_single(seed, fork_pct > 0u64)
+    } else {
+        gen_single(seed, trap_pct, fork_pct)
+    }
+}
+
+priv fn gen_case_batch(ownership: bool, seeds: [u64], trap_pct: u64, fork_pct: u64) -> str {
+    if ownership {
+        gen_own_batch(seeds, fork_pct > 0u64)
+    } else {
+        gen_batch(seeds, trap_pct, fork_pct)
+    }
+}
+
+priv fn mode_repro_line(compiler: str, m: Mode, file_name: str) -> str {
+    let q_comp = std.os.shell_quote(compiler)
+    let q_file = std.os.shell_quote(file_name)
+    match m {
+        .Vm => "${q_comp} test --engine vm ${q_file}"
+        .LlvmDev => "BLOOD_DEV_BACKEND=llvm ${q_comp} test --engine native ${q_file}"
+        .LlvmRel => "${q_comp} test --engine native --release ${q_file}"
+        .X64 => "BLOOD_DEV_BACKEND=x64 BLOOD_DEV_STRICT=1 BLOOD_DEV_FRESH=1 ${q_comp} test --engine native ${q_file}"
+        .Guarded => "${q_comp} test --engine native --guard ${q_file}"
+        .AsanDev => "${q_comp} test --engine native --asan ${q_file}"
+        .AsanRel => "${q_comp} test --engine native --release --asan ${q_file}"
+        .Scrub => "BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 BLOOD_RT_GUARD=1 ${q_comp} test --engine native ${q_file}"
+    }
+}
+
+priv fn build_ownership_repro_cmd(compiler: str, runs: [ModeRun], file_name: str) -> str {
+    let pair = witness_modes(runs)
+    let a = mode_repro_line(compiler, pair[0u64], file_name)
+    let b = mode_repro_line(compiler, pair[1u64], file_name)
+    "${a}\n${b}"
+}
+
+priv fn format_observed_outcomes(runs: [ModeRun]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(runs.len())
+    for mr in runs {
+        parts.push("${mode_name(mr.mode)}=${outcome_summary(mr.outcomes[0u64])}")
+    }
+    std.text.join(parts, ", ")
+}
+
 priv fn run_single_seed(
     runner: Runner,
     scratch: str,
@@ -145,9 +258,10 @@ priv fn run_single_seed(
     fork_pct: u64,
     max_shrink: u64,
     mut repro_dir: str,
+    mut ctx: FuzzContext,
     mut summary: Summary,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let src = gen_single(seed, trap_pct, fork_pct)
+    let src = gen_case_single(ctx.ownership, seed, trap_pct, fork_pct)
     let workdir = std.path.join(scratch, "single_pkg")
     let db = std.path.join(scratch, "single_db")
     std.sys.Fs.remove_tree(db)?
@@ -175,16 +289,40 @@ priv fn run_single_seed(
         return
     }
     summary.mismatched = summary.mismatched + 1u64
+    let sig = if ctx.ownership { slot_mismatch_signature(runs.view_of(), 0u64) } else { "" }
+    if ctx.ownership {
+        if !should_dedup_keep(ctx.seen_sigs.view_of(), sig) {
+            return
+        }
+        ctx.seen_sigs.push(sig.clone())
+    }
     let shrunk = shrink_repro(runner, scratch, modes, src, move runs, true, max_shrink)?
     let orig_l = shrunk.original_lines
     let shrunk_l = shrunk.shrunk_lines
     let steps = shrunk.steps
     let dest = ensure_repro_dir(mut repro_dir)?
-    let (bp, jp) = save_repro(dest, seed, kind, shrunk)?
+    let repro_kind = if ctx.ownership { sig.clone() } else { kind }
+    if ctx.ownership {
+        let adv_cmd = build_ownership_repro_cmd(ctx.compiler_cmd, shrunk.runs.view_of(), "repro-seed-${seed}.blood")
+        let adv_obs = format_observed_outcomes(shrunk.runs.view_of())
+        let _adv = save_advisory(
+            dest,
+            seed,
+            sig,
+            ctx.blood_version,
+            ctx.commit_sha,
+            ctx.os_arch,
+            adv_cmd,
+            adv_obs,
+            orig_l,
+            shrunk_l,
+        )?
+    }
+    let (bp, jp) = save_repro(dest, seed, repro_kind, shrunk)?
     summary.repro_dir = dest
     summary.repros.push(SavedRepro {
         seed,
-        mismatch_kind: kind,
+        mismatch_kind: repro_kind,
         original_lines: orig_l,
         shrunk_lines: shrunk_l,
         shrink_steps: steps,
@@ -212,37 +350,38 @@ priv fn bisect_batch(
     max_shrink: u64,
     mut repro_dir: str,
     depth: u64,
+    mut ctx: FuzzContext,
     mut summary: Summary,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if seeds.len() == 0u64 { return }
     if seeds.len() == 1u64 {
-        run_single_seed(runner, scratch, modes, seeds[0u64], trap_pct, fork_pct, max_shrink, mut repro_dir, mut summary)?
+        run_single_seed(runner, scratch, modes, seeds[0u64], trap_pct, fork_pct, max_shrink, mut repro_dir, mut ctx, mut summary)?
         return
     }
     let workdir = std.path.join(scratch, "batch_pkg_${depth}")
     let db = std.path.join(scratch, "batch_db_${depth}")
     std.sys.Fs.remove_tree(db)?
-    let src = gen_batch(seeds, trap_pct, fork_pct)
+    let src = gen_case_batch(ctx.ownership, seeds, trap_pct, fork_pct)
     write_package(workdir, src)?
     let cv = run_check(runner, workdir, db)?
     if !cv.ok {
         let mid = seeds.len() / 2u64
-        bisect_batch(runner, scratch, modes, seeds[0u64..mid], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut summary)?
-        bisect_batch(runner, scratch, modes, seeds[mid..seeds.len()], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut summary)?
+        bisect_batch(runner, scratch, modes, seeds[0u64..mid], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut ctx, mut summary)?
+        bisect_batch(runner, scratch, modes, seeds[mid..seeds.len()], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut ctx, mut summary)?
         return
     }
     let runs = run_all_modes(runner, workdir, db, modes, seeds.len(), true)?
     if batch_has_infra_failure(runs.view_of()) {
         let mid = seeds.len() / 2u64
-        bisect_batch(runner, scratch, modes, seeds[0u64..mid], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut summary)?
-        bisect_batch(runner, scratch, modes, seeds[mid..seeds.len()], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut summary)?
+        bisect_batch(runner, scratch, modes, seeds[0u64..mid], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut ctx, mut summary)?
+        bisect_batch(runner, scratch, modes, seeds[mid..seeds.len()], trap_pct, fork_pct, max_shrink, mut repro_dir, depth + 1u64, mut ctx, mut summary)?
         return
     }
     for i in 0u64..seeds.len() {
         let kind = slot_mismatch_kind(runs.view_of(), i)
         if kind.len() > 0u64 {
             // Re-run in isolation and shrink.
-            run_single_seed(runner, scratch, modes, seeds[i], trap_pct, fork_pct, max_shrink, mut repro_dir, mut summary)?
+            run_single_seed(runner, scratch, modes, seeds[i], trap_pct, fork_pct, max_shrink, mut repro_dir, mut ctx, mut summary)?
         } else {
             summary.compile_ok = summary.compile_ok + 1u64
             if slot_any_timeout(runs.view_of(), i) {
@@ -361,14 +500,19 @@ priv fn run_fuzz(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     if opts.incremental {
         return run_incremental_mode(opts)
     }
+    if opts.export_unwind {
+        return run_export_unwind_mode(opts)
+    }
     try {
         if opts.trap_pct > 100u64 { fail Problem { message: "--trap-pct must be in 0..=100" } }
+        if opts.ownership && opts.edit_mode { fail Problem { message: "--edit-mode cannot be combined with --ownership" } }
         let modes = parse_modes(opts.modes)?
         validate_fork_options(opts.fork_pct, modes.view_of())?
         let seeds = build_seed_list(opts)?
         let batch_size = if opts.batch == 0u64 { 1u64 } else { opts.batch }
         let timeout_sec = resolve_timeout_sec(opts.timeout, 15)?
         let runner = runner_new(opts.compiler, timeout_sec)?
+        let ctx = init_fuzz_context(opts.ownership, opts.compiler, runner.driver)
         let tmp = std.r#test.TempDir.with_prefix("blood-diff-fuzz")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let scratch = tmp.path()
@@ -397,7 +541,7 @@ priv fn run_fuzz(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
             let rem = seeds.len() - pos
             let end = if batch_size > rem { seeds.len() } else { pos + batch_size }
             let slice = seeds.view_of()[pos..end]
-            bisect_batch(runner, scratch, modes.view_of(), slice, opts.trap_pct, opts.fork_pct, opts.max_shrink_steps, mut repro_dir, 0u64, mut summary)?
+            bisect_batch(runner, scratch, modes.view_of(), slice, opts.trap_pct, opts.fork_pct, opts.max_shrink_steps, mut repro_dir, 0u64, mut ctx, mut summary)?
             if opts.edit_mode {
                 check_edit_mode(runner, scratch, modes.view_of(), slice, opts.trap_pct, opts.fork_pct, mut repro_dir, mut summary)?
             }
@@ -414,7 +558,8 @@ priv fn run_fuzz(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         }
         let bytes = std.bytes.of_str(text)
         std.sys.Stdio.write_out(bytes.view_of())?
-        summary_exit_code(summary.mismatched, summary.edit_mismatched, summary.compile_rejected, summary.non_verdicts, summary.timeouts)
+        let rejected_for_exit = if opts.ownership { 0u64 } else { summary.compile_rejected }
+        summary_exit_code(summary.mismatched, summary.edit_mismatched, rejected_for_exit, summary.non_verdicts, summary.timeouts)
     } catch {
         Problem { message } => { std.sys.Stdio.eprintln("diff-fuzz: ${message}"); 2u8 }
         std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("diff-fuzz: ${path}: ${kind}"); 2u8 }

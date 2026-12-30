@@ -3140,3 +3140,124 @@ test "export_unwind generator emits valid @export ABI and C host harness" {
     assert mtx.driver_c.contains("m0 == 0xDEADBEE1ULL || m0 == 0xDEADBEE2ULL")
     assert mtx.driver_c.contains("MUTEX_POST:")
 }
+
+test "ownership mode rejects vm when fork-pct is nonzero and defaults cleanly" {
+    let vm_modes: [Mode; 2] = [.Vm, .AsanDev]
+    assert (try validate_fork_options(10u64, vm_modes)) is .Err
+    assert (try validate_fork_options(0u64, vm_modes)) is .Ok
+    assert should_dedup_keep(["a"], "a") == false
+    assert should_dedup_keep(["a"], "b") == true
+}
+
+test "ownership mode allows check rejections, deduplicates signatures, and writes advisories" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bdf-own-e2e")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let scratch = std.sys.Fs.resolve(temp.path())?
+
+        // 1. CLI flags --ownership and --export-unwind parse cleanly; --ownership --edit-mode fails loud.
+        let own_opts = cli.parse<Options>(["--ownership"])?
+        assert own_opts.ownership && !own_opts.export_unwind
+        let unwind_opts = cli.parse<Options>(["--export-unwind"])?
+        assert unwind_opts.export_unwind && !unwind_opts.ownership
+        let bad_combo = cli.parse<Options>(["--ownership", "--edit-mode", "--compiler", "/nonexistent/blood"])?
+        assert run_fuzz(bad_combo) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--edit-mode cannot be combined with --ownership")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // 2. Fake compiler: seed 1 check-rejected; non-ownership exits 1, ownership exits 0 with first_rejected.
+        let ver_marker = std.path.join(scratch, "ver.marker")
+        let reject_bin = std.path.join(scratch, "fake-reject")
+        let reject_tmpl = r#"#!/bin/sh
+set -u
+if [ "${1:-}" = "--version" ]; then
+  printf '1' > __VER__
+  echo "blood 0.0.26-test"
+  exit 0
+fi
+shift 3
+if [ "${1:-}" = "check" ]; then
+  echo '{"ok":false,"diagnostics":[{"code":"own_escape","message":"borrowed view escapes"}]}'
+  exit 1
+fi
+exit 2
+"#
+        write_executable_script(reject_bin, std.text.replace(reject_tmpl, "__VER__", std.os.shell_quote(ver_marker)))?
+
+        let non_own_rej = cli.parse<Options>([
+            "--compiler", reject_bin.clone(), "--modes", "llvm-dev,asan-dev", "--seeds", "1..2", "--json",
+        ])?
+        assert run_fuzz(non_own_rej) == 1u8
+        assert !std.sys.Fs.exists(ver_marker)?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"compile_rejected\":1")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let own_rej = cli.parse<Options>([
+            "--ownership", "--compiler", reject_bin, "--modes", "llvm-dev,asan-dev", "--seeds", "1..2", "--json",
+        ])?
+        assert run_fuzz(own_rej) == 0u8
+        assert std.sys.Fs.exists(ver_marker)?
+        let rej_out = std.sys.Stdio.Capture.stdout_text()?
+        assert rej_out.contains("\"compile_rejected\":1")
+        assert rej_out.contains("seed 1: borrowed view escapes")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // 3. Deduplication & advisory bundle: seeds 1 & 2 share asan_heap-use-after-free, seed 3 has asan_stack-buffer-overflow.
+        let out_dir = std.path.join(scratch, "out")
+        let fuzz_bin = std.path.join(scratch, "fake-fuzz")
+        let fuzz_src = r#"#!/bin/sh
+set -u
+if [ "${1:-}" = "--version" ]; then
+  echo "blood 0.0.26-test"
+  exit 0
+fi
+shift 3
+if [ "${1:-}" = "check" ]; then
+  echo '{"ok":true,"diagnostics":[]}'
+  exit 0
+fi
+if [ "${1:-}" = "test" ]; then
+  has_asan=0
+  for a in "$@"; do
+    if [ "$a" = "--asan" ]; then has_asan=1; fi
+  done
+  if [ "$has_asan" = "0" ]; then
+    echo '{"choices":[{"name":"fuzz.t_0","engine":"native","refusal":"","observation":{"engine":"native","stop":"Complete","detail":"","cutover":""}}],"refusals":[]}'
+    exit 0
+  fi
+  if grep -q "// seed: 3 " src/main.blood; then
+    echo '{"choices":[{"name":"fuzz.t_0","engine":"native","refusal":"","observation":{"engine":"native","stop":"Crash","detail":"ERROR: AddressSanitizer: stack-buffer-overflow on 0x56","cutover":""}}],"refusals":[]}'
+  else
+    echo '{"choices":[{"name":"fuzz.t_0","engine":"native","refusal":"","observation":{"engine":"native","stop":"Crash","detail":"ERROR: AddressSanitizer: heap-use-after-free on 0x12","cutover":""}}],"refusals":[]}'
+  fi
+  exit 1
+fi
+exit 2
+"#
+        write_executable_script(fuzz_bin, fuzz_src)?
+        let dedup_opts = cli.parse<Options>([
+            "--ownership", "--compiler", fuzz_bin, "--modes", "llvm-dev,asan-dev",
+            "--seeds", "1..4", "--batch", "1", "--max-shrink-steps", "0", "--out", out_dir.clone(), "--json",
+        ])?
+        assert run_fuzz(dedup_opts) == 1u8
+        let summary_json = std.sys.Stdio.Capture.stdout_text()?
+        assert summary_json.contains("\"mismatched\":3")
+        assert std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-1.blood"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-1.json"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "advisory-seed-1.md"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-2.blood"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "advisory-seed-2.md"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-3.blood"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "repro-seed-3.json"))?
+        assert std.sys.Fs.exists(std.path.join(out_dir, "advisory-seed-3.md"))?
+        let adv1 = std.sys.Fs.read_text(std.path.join(out_dir, "advisory-seed-1.md"))?
+        assert adv1.contains("blood 0.0.26-test")
+        assert adv1.contains("value_vs_crash:asan_heap-use-after-free")
+        assert adv1.contains("--asan")
+        let adv3 = std.sys.Fs.read_text(std.path.join(out_dir, "advisory-seed-3.md"))?
+        assert adv3.contains("value_vs_crash:asan_stack-buffer-overflow")
+    }
+}
