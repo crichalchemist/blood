@@ -10,6 +10,9 @@ pub enum Mode {
     LlvmRel,
     X64,
     Guarded,
+    AsanDev,
+    AsanRel,
+    Scrub,
 }
 
 pub fn mode_name(m: Mode) -> str {
@@ -19,6 +22,9 @@ pub fn mode_name(m: Mode) -> str {
         .LlvmRel => "llvm-rel"
         .X64 => "x64"
         .Guarded => "guarded"
+        .AsanDev => "asan-dev"
+        .AsanRel => "asan-rel"
+        .Scrub => "scrub"
     }
 }
 
@@ -27,9 +33,8 @@ pub fn mode_name(m: Mode) -> str {
 pub fn mode_engine(m: Mode) -> str {
     match m {
         .Vm => "vm"
-        .LlvmDev => "native"
-        .LlvmRel => "release"
-        .X64 => "native"
+        .LlvmDev | .X64 | .AsanDev | .Scrub => "native"
+        .LlvmRel | .AsanRel => "release"
         .Guarded => "guarded"
     }
 }
@@ -44,7 +49,10 @@ pub fn parse_modes(spec: str) -> Vec<Mode> fails { Problem } {
             else if name == "llvm-rel" { .LlvmRel }
             else if name == "x64" { .X64 }
             else if name == "guarded" { .Guarded }
-            else { fail Problem { message: "unknown mode '$name' (expected vm, llvm-dev, llvm-rel, x64, or guarded)" } }
+            else if name == "asan-dev" { .AsanDev }
+            else if name == "asan-rel" { .AsanRel }
+            else if name == "scrub" { .Scrub }
+            else { fail Problem { message: "unknown mode '$name' (expected vm, llvm-dev, llvm-rel, x64, guarded, asan-dev, asan-rel, or scrub)" } }
         if !out.contains(m) { out.push(m) }
     }
     if out.len() < 2u64 {
@@ -209,6 +217,49 @@ priv fn extract_trap_kind(detail: str) -> Option<str> {
     .None
 }
 
+priv fn leading_ident_dash(s: str) -> str {
+    let end: u64 = 0u64
+    while end < s.len() {
+        let c = s.byte(end)
+        let ok = c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !ok { break }
+        end = end + 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Extracts a coarse crash class tag from a sanitizer, scrub, or signal crash detail string.
+pub fn extract_crash_tag(detail: str) -> str {
+    if split_pair(detail, "AddressSanitizer: ") is .Some((_, rest)) {
+        let tok = leading_ident_dash(rest.trim())
+        if tok.len() > 0u64 { return "asan_${tok}" }
+        return "asan"
+    }
+    if detail.contains("UndefinedBehaviorSanitizer") { return "ubsan" }
+    let lower = std.text.ascii_lower_str(detail)
+    if lower.contains("0xdddd") { return "scrub_0xdd" }
+    if split_pair(lower, "signal ") is .Some((_, rest)) {
+        let num = leading_trap_token(rest.trim())
+        if num.len() > 0u64 { return "signal_${num}" }
+        return "signal"
+    }
+    "other"
+}
+
+/// Returns a stable signature for `o`, preserving trap kinds and crash subclasses.
+pub fn outcome_signature(o: Outcome) -> str {
+    match o {
+        .Value { .. } => "value"
+        .Trap { kind } => "trap:${kind}"
+        .Crash { detail } => "crash:${extract_crash_tag(detail)}"
+        .Failed { .. } => "failed"
+        .Timeout => "timeout"
+        .Gap { .. } => "gap"
+        .Refused { .. } => "refused"
+        .Missing => "missing"
+    }
+}
+
 pub fn normalize_observation(stop: str, detail: str, refusal: str, expected_engine: str, actual_engine: str, cutover: str) -> Outcome {
     if refusal.len() > 0u64 {
         return .Refused { reason: refusal.clone() }
@@ -358,6 +409,9 @@ pub fn base_blood_cmd(r: Runner, workdir: str, db: str, extra_env: [str], wall_s
         "BLOOD_TEST_VM",
         "BLOOD_DB",
         "BLOOD_BRANCH",
+        "BLOOD_RT_SCRUB",
+        "BLOOD_RT_NOCACHE",
+        "BLOOD_RT_GUARD",
     ] {
         std.sys.arg(mut cmd, "-u")
         std.sys.arg(mut cmd, key)
@@ -484,6 +538,12 @@ pub fn mode_test_cmd(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u
             extra.push(if cold_x64 { "BLOOD_DEV_FRESH=1" } else { "BLOOD_DEV_FRESH=0" })
         }
         .Guarded => { () }
+        .AsanDev | .AsanRel => { () }
+        .Scrub => {
+            extra.push("BLOOD_RT_SCRUB=1")
+            extra.push("BLOOD_RT_NOCACHE=1")
+            extra.push("BLOOD_RT_GUARD=1")
+        }
     }
     let wall = batch_wall_sec(r.timeout_sec, slot_count)
     let cmd = base_blood_cmd(r, workdir, db, extra.view_of(), wall)
@@ -493,7 +553,7 @@ pub fn mode_test_cmd(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u
             std.sys.arg(mut cmd, "--engine")
             std.sys.arg(mut cmd, "vm")
         }
-        .LlvmDev | .X64 => {
+        .LlvmDev | .X64 | .Scrub => {
             std.sys.arg(mut cmd, "--engine")
             std.sys.arg(mut cmd, "native")
         }
@@ -506,6 +566,17 @@ pub fn mode_test_cmd(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u
             std.sys.arg(mut cmd, "--engine")
             std.sys.arg(mut cmd, "native")
             std.sys.arg(mut cmd, "--guard")
+        }
+        .AsanDev => {
+            std.sys.arg(mut cmd, "--engine")
+            std.sys.arg(mut cmd, "native")
+            std.sys.arg(mut cmd, "--asan")
+        }
+        .AsanRel => {
+            std.sys.arg(mut cmd, "--engine")
+            std.sys.arg(mut cmd, "native")
+            std.sys.arg(mut cmd, "--release")
+            std.sys.arg(mut cmd, "--asan")
         }
     }
     std.sys.arg(mut cmd, "--timeout")
@@ -623,18 +694,29 @@ pub fn run_all_modes(r: Runner, workdir: str, db: str, modes: [Mode], slot_count
     runs
 }
 
+priv fn first_mismatch_index(runs: [ModeRun], slot: u64) -> Option<u64> {
+    if runs.len() < 2u64 { return .None }
+    let first = runs[0u64].outcomes[slot]
+    for i in 1u64..runs.len() {
+        if runs[i].outcomes[slot] != first {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// Returns a deterministic mismatch kind tag (e.g. "value_vs_value", "value_vs_trap"),
 /// or `""` when every backend agrees for `slot`.
 pub fn slot_mismatch_kind(runs: [ModeRun], slot: u64) -> str {
-    if runs.len() < 2u64 { return "" }
-    let first = runs[0u64].outcomes[slot]
-    for i in 1u64..runs.len() {
-        let cur = runs[i].outcomes[slot]
-        if cur != first {
-            return "${outcome_tag(first)}_vs_${outcome_tag(cur)}"
-        }
-    }
-    ""
+    let .Some(i) = first_mismatch_index(runs, slot) else { return "" }
+    "${outcome_tag(runs[0u64].outcomes[slot])}_vs_${outcome_tag(runs[i].outcomes[slot])}"
+}
+
+/// Returns a deterministic mismatch signature preserving trap kinds and crash subclasses
+/// (e.g. "value_vs_crash:asan_heap-use-after-free"), or `""` when every backend agrees for `slot`.
+pub fn slot_mismatch_signature(runs: [ModeRun], slot: u64) -> str {
+    let .Some(i) = first_mismatch_index(runs, slot) else { return "" }
+    "${outcome_signature(runs[0u64].outcomes[slot])}_vs_${outcome_signature(runs[i].outcomes[slot])}"
 }
 
 pub fn slot_is_verdict(runs: [ModeRun], slot: u64) -> bool {

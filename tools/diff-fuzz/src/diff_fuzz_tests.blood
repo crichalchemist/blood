@@ -3009,3 +3009,53 @@ priv fn load_repro_problem(repro_dir: str) -> Option<str> needs { std.sys.Fs } f
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
     }
 }
+
+test "parse_modes accepts asan-dev, asan-rel, and scrub with exact engine strings" {
+    let modes = parse_modes("llvm-dev,llvm-rel,asan-dev,asan-rel,scrub")?
+    assert modes.len() == 5u64
+    assert mode_name(modes[2u64]) == "asan-dev" && mode_engine(modes[2u64]) == "native"
+    assert mode_name(modes[3u64]) == "asan-rel" && mode_engine(modes[3u64]) == "release"
+    assert mode_name(modes[4u64]) == "scrub" && mode_engine(modes[4u64]) == "native"
+}
+
+test "outcome_signature preserves sanitizer and trap classes for shrinker stability" {
+    let uaf = Outcome.Crash { detail: "ERROR: AddressSanitizer: heap-use-after-free on address 0x1234" }
+    let sbo = Outcome.Crash { detail: "ERROR: AddressSanitizer: stack-buffer-overflow on address 0x5678" }
+    let sigv = Outcome.Crash { detail: "terminated by signal 11 (SIGSEGV)" }
+    let scrub = Outcome.Crash { detail: "fault reading poisoned address 0xdddddddddddddddd" }
+    let trap = Outcome.Trap { kind: "use_after_free" }
+    let val = Outcome.Value { value: "0" }
+    assert outcome_signature(uaf) == "crash:asan_heap-use-after-free"
+    assert outcome_signature(sbo) == "crash:asan_stack-buffer-overflow"
+    assert outcome_signature(uaf) != outcome_signature(sbo)
+    assert outcome_signature(sigv) == "crash:signal_11"
+    assert outcome_signature(scrub) == "crash:scrub_0xdd"
+    assert outcome_signature(trap) == "trap:use_after_free"
+    assert outcome_signature(val) == "value"
+
+    let r_ok = ModeRun { mode: .LlvmDev, exit_status: "code(0)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [Outcome.Value { value: "0" }], raw_details: [""] }
+    let r_ok2 = ModeRun { mode: .LlvmDev, exit_status: "code(0)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [val], raw_details: [""] }
+    let r_uaf = ModeRun { mode: .AsanDev, exit_status: "signal(6)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [uaf], raw_details: [""] }
+    let r_sbo = ModeRun { mode: .AsanDev, exit_status: "signal(6)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [sbo], raw_details: [""] }
+    let runs_uaf = [r_ok, r_uaf]
+    let runs_sbo = [r_ok2, r_sbo]
+    assert slot_mismatch_signature(runs_uaf, 0u64) == "value_vs_crash:asan_heap-use-after-free"
+    assert slot_mismatch_signature(runs_uaf, 0u64) != slot_mismatch_signature(runs_sbo, 0u64)
+    assert outcome_signature(Outcome.Crash { detail: "runtime error: UndefinedBehaviorSanitizer" }) == "crash:ubsan"
+    assert outcome_signature(Outcome.Crash { detail: "unexpected crash" }) == "crash:other"
+}
+
+test "mode_test_cmd passes --asan and scrub env vars" {
+    let r = Runner { driver: "/bin/blood", env_bin: "/usr/bin/env", timeout_sec: 15u64 }
+    let c_asan = mode_test_cmd(r, "/tmp/w", "/tmp/db", .AsanDev, 1u64, true)
+    assert c_asan.args.contains("--asan") && !c_asan.args.contains("--release")
+    assert c_asan.args.contains("BLOOD_RT_SCRUB") && !c_asan.args.contains("BLOOD_RT_SCRUB=1")
+    assert c_asan.args.contains("BLOOD_RT_NOCACHE") && !c_asan.args.contains("BLOOD_RT_NOCACHE=1")
+    assert c_asan.args.contains("BLOOD_RT_GUARD") && !c_asan.args.contains("BLOOD_RT_GUARD=1")
+    let c_asan_rel = mode_test_cmd(r, "/tmp/w", "/tmp/db", .AsanRel, 1u64, true)
+    assert c_asan_rel.args.contains("--asan") && c_asan_rel.args.contains("--release")
+    let c_scrub = mode_test_cmd(r, "/tmp/w", "/tmp/db", .Scrub, 1u64, true)
+    assert c_scrub.args.contains("BLOOD_RT_SCRUB=1")
+    assert c_scrub.args.contains("BLOOD_RT_NOCACHE=1")
+    assert c_scrub.args.contains("BLOOD_RT_GUARD=1")
+}
