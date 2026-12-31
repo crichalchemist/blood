@@ -1,0 +1,159 @@
+/// Host-independent static-object emission for `x86_64-unknown-none`.
+namespace blood.emit
+
+priv fn bare_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { EmitFault } {
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => ()
+        .Err(_) => fail EmitFault.BodyGap { item: path.clone(), reason: "write failed" }
+    }
+}
+
+priv fn bare_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EmitFault } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail EmitFault.BodyGap { item: path.clone(), reason: "read failed" }
+    }
+}
+
+priv fn bare_lower_unit(move raw: compiler.UnitInput, owner: str, mut seen: Set<str>) -> compiler.ObjImage fails { EmitFault } {
+    if raw.function.counted is .None { fail EmitFault.BodyGap { item: owner.clone(), reason: "missing solved ownership" } }
+    let verified = try {
+        emit_direct_verify_unit(move raw)?
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason }
+    }
+    let uin = verified.into_input()
+    if dev_route_gap(uin.function) is .Some(reason) {
+        fail EmitFault.BodyGap { item: owner.clone(), reason: reason.clone() }
+    }
+    let sites = dev_sites(owner, uin.source)
+    let rows: Vec<compiler.EmitRow> = []
+    let (img, _) = try {
+        dev_lower_program_deps(mut uin, move sites, mut rows, mut seen)?
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason }
+        DevGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason }
+    }
+    if rows.len() != 0u64 {
+        fail EmitFault.BodyGap { item: owner.clone(), reason: "bare direct lowering emitted LLVM glue" }
+    }
+    img
+}
+
+/// Lower, compile, and link one normal bare executable without the hosted JIT/provider path.
+pub fn emit_bare_x64(
+    mut cs: blood.query.QuerySession,
+    product: blood_core.Product,
+    link: blood.query.LinkInputs,
+    opts: ConductBuildOptions,
+    path: str,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    emitter: compiler.UnitEmitterId,
+) -> DevPublished needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
+    let inputs = try {
+        cs.selected_inputs(product, link.units)?
+    } catch {
+        _ => fail EmitFault.BodyGap { item: "query", reason: "unavailable settled units" }
+    }
+    let objs_fd = emit_ensure_real_dir(opts.objs_dir)?
+    std.os.DirFd.close_quiet(move objs_fd)
+    let seen = Set.new<str>()
+    let objects: Vec<str> = []
+    for i in 0..inputs.len() {
+        let uin = inputs[i].clone()
+        if uin.target != link.request.target || !(uin.rt_mode is .Program) {
+            fail EmitFault.BodyGap { item: link.units[i].owner.clone(), reason: "incompatible selected unit" }
+        }
+        uin.source = sources.get_cloned(link.units[i].id)
+        let img = bare_lower_unit(move uin, link.units[i].owner.clone(), mut seen)?
+        let obj = try {
+            compiler.elf64_object(img)?
+        } catch {
+            _ => fail EmitFault.BodyGap { item: link.units[i].owner.clone(), reason: "the ELF64 writer refused the image" }
+        }
+        let out = "${opts.objs_dir}/bare-${i}.o"
+        bare_write(out, obj)?
+        objects.push(out)
+    }
+
+    let rt = compiler.RtInput { target: link.request.target.clone(), arena_capacity_bytes: 0u64, unchecked_bounds: false, mode: .Resident }
+    let rt_ir = try {
+        rt.emit_bare_x64_rt_ir()?
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "bare runtime", reason }
+    }
+    let runtime_ll = "${opts.objs_dir}/bare-runtime.ll"
+    bare_write(runtime_ll, std.bytes.of_str(rt_ir))?
+    let native_spec = NativeLinkSpec {
+        inputs: opts.link.inputs.clone(),
+        c_sources: opts.link.c_sources.clone(),
+    }
+    native_spec.c_sources.push(runtime_ll.clone())
+    let target = try {
+        blood.drive_core.Target.parse(link.request.target)?
+    } catch {
+        _ => fail EmitFault.InvalidTarget { target: link.request.target.clone() }
+    }
+    let cc = CcIdentity { version: "blood-bare-x64", target: link.request.target.clone(), flags: [] }
+    let disk = blood.drive_core.system_disk()
+    let (native_inputs, _) = try {
+        link_inputs_native(native_spec, .Dev, target, opts.objs_dir, opts.cc_path, cc, mut disk)?
+    } catch {
+        _ => fail EmitFault.BodyGap { item: "native c_sources", reason: "freestanding compile failed" }
+    }
+    let prog = (try cs.closed(product)).ok() ?? fail EmitFault.BodyGap { item: "query", reason: "unavailable cold program" }
+    if prog.const_trap is .Trapped {
+        fail EmitFault.BodyGap { item: "consts", reason: "trapping const requires runtime prelude" }
+    }
+    let (const_rows, _, _) = emit_build_const_shards(prog, emitter, opts.jobs)?
+    if const_rows.len() != 0u64 {
+        let const_img = compiler.ObjImage { target: .X86_64, text: [], rodata: [], symbols: [], relocs: [] }
+        let buckets = const_rows.keys()
+        buckets.sort()
+        for bucket in buckets {
+            let rows = const_rows.get_view(bucket) ?? fail EmitFault.BodyGap { item: "consts", reason: "missing constant shard" }
+            for ri in 0..rows.len() {
+                let blobs = match compiler.x64_const_unit_blobs(rows[ri]) {
+                    .Ok(items) => items
+                    .Err(why) => fail EmitFault.BodyGap { item: "consts", reason: why }
+                }
+                try {
+                    compiler.const_rodata_append(mut const_img, blobs)?
+                } catch {
+                    _ => fail EmitFault.BodyGap { item: "consts", reason: "rodata layout failed" }
+                }
+            }
+        }
+        if const_img.symbols.len() != 0u64 {
+            let obj = try {
+                compiler.elf64_object(const_img)?
+            } catch {
+                _ => fail EmitFault.BodyGap { item: "consts", reason: "the ELF64 writer refused the const image" }
+            }
+            let out = "${opts.objs_dir}/bare-consts.o"
+            bare_write(out, obj)?
+            objects.push(out)
+        }
+    }
+    let plan = blood.drive_core.LinkPlan {
+        objects,
+        out_path: path.clone(),
+        purpose: .Dev,
+        target,
+        kind: .Executable,
+    }
+    let _ = try {
+        blood.drive_core.link_objects_with(plan, native_inputs, opts.cc_path)?
+    } catch {
+        _ => fail EmitFault.BodyGap { item: path.clone(), reason: "bare x86_64 link failed" }
+    }
+    let linked = bare_read(path)?
+    DevPublished {
+        image: .X64(blood.dev_x64.Image {
+            root: opts.objs_dir.clone(),
+            provider: blood.dev_x64.standalone_provider(),
+            roots: .Program(true),
+        }),
+        primary_digest: .Some(blood.digest(OUTPUT_FILE_DOMAIN, linked.view_of())),
+    }
+}

@@ -9,6 +9,19 @@ pub fn dev_x64_candidate(purpose: blood.drive_core.EmitPurpose, target: str, opt
         && opts.locate is .Off && opts.kind is .Executable && opts.state_abi is .None && opts.emit_header is .None
 }
 
+/// Host-independent bare static-object candidate for `x86_64-unknown-none` executable builds.
+pub fn dev_x64_bare_candidate(purpose: blood.drive_core.EmitPurpose, target: str, opts: ConductBuildOptions) -> bool needs { std.os.Libc } {
+    if !(purpose is .Dev) { return false }
+    if !(compiler.target_from_triple(target) is .Some(.X86_64None)) { return false }
+    if opts.symbols || !(opts.locate is .Off) || !(opts.kind is .Executable) || opts.state_abi is .Some(_) || opts.emit_header is .Some(_) { return false }
+    if !(opts.sanitizer is compiler.Sanitizer.None) { return false }
+    let backend = match opts.dev_backend {
+        .Some(choice) => Option<DevBackend>.Some(choice)
+        .None => dev_backend_explicit()
+    }
+    backend is .None || backend is .Some(.X64)
+}
+
 /// Which replay of one accepted plan a stats line describes. `Leaf` reuses the sealed directory
 /// for a leaf edit, `Extend` added provider metadata, `Graph` re-closed and re-proved the graph,
 /// and `Cold` built without a prior index. The tag is the one word `dev_stats` prints.
@@ -46,71 +59,6 @@ priv fn x64_layer1_cold(cache: str, target: str, emitter: compiler.UnitEmitterId
         helpers: [], dependencies: blood.codec.pack(emitter), bridges: [],
     }
     DevCold { source, emitter: emitter.clone(), cache: cache.clone(), clang: clang.clone(), toolchain: toolchain.clone(), workers }
-}
-
-priv fn x64_const_relocs(ptrs: Vec<compiler.ConstPtr>, names: Map<str, str>) -> Vec<blood.dev_x64.StandaloneConstReloc> {
-    let relocs: Vec<blood.dev_x64.StandaloneConstReloc> = Vec.with_capacity(ptrs.len())
-    for p in ptrs {
-        let target = names.get_cloned(p.sym) ?? compiler.sym_ident(p.sym)
-        relocs.push(blood.dev_x64.StandaloneConstReloc { at: p.at, target: .Const(target), addend: 0i64 })
-    }
-    relocs
-}
-
-/// Lower one validated `ConstShardRow` into standalone read-only blobs (scoped string
-/// literals, scoped side globals, and the root constant), matching `const_unit_rows`
-/// layout: NUL-terminated `align 1` strings, 8-byte trailing zero guard and
-/// `max(align, BUF_DATA_ALIGN)` on `hdr` side rows, and `max(align, 1)` on headerless `cell` side rows.
-priv fn x64_const_unit_blobs(row: ConstShardRow) -> Result<Vec<blood.dev_x64.StandaloneConst>, str> {
-    let input = match (try compiler.check_const_unit_input(row.input.clone())) {
-        .Ok(checked) => checked
-        .Err(compiler.BodyGap { reason }) => return .Err("invalid const ${row.name}: $reason")
-    }
-    let .Some(target) = compiler.target_from_triple(input.target) else {
-        return .Err("unknown const target ${input.target}")
-    }
-    if !(target is .X86_64Linux) { return .Err("non-x64 const target ${input.target}") }
-    let names = Map.new<str, str>()
-    if input.strings.len() > 0u64 || input.side.len() > 0u64 {
-        let scope = compiler.derive_hex64("blood.x64.const.private.v1", row.name)
-        for s in input.strings {
-            if names.contains(s.sym) { return .Err("duplicate local const symbol ${s.sym} in ${row.name}") }
-            names.insert_str_view(s.sym, ".u_${scope}_${compiler.sym_ident(s.sym)}")
-        }
-        for s in input.side {
-            if names.contains(s.sym) { return .Err("duplicate local const symbol ${s.sym} in ${row.name}") }
-            names.insert_str_view(s.sym, ".u_${scope}_${compiler.sym_ident(s.sym)}")
-        }
-    }
-    let out: Vec<blood.dev_x64.StandaloneConst> = Vec.with_capacity(input.strings.len() + input.side.len() + 1u64)
-    for s in input.strings {
-        let sym = names.get_cloned(s.sym) ?? compiler.sym_ident(s.sym)
-        let raw = std.bytes.of_str(s.text)
-        raw.push(0u8)
-        out.push(blood.dev_x64.StandaloneConst { name: sym, align: 1u64, bytes: raw })
-    }
-    for s in input.side {
-        let sym = names.get_cloned(s.sym) ?? compiler.sym_ident(s.sym)
-        let min_align = if s.hdr { compiler.BUF_DATA_ALIGN } else { 1u64 }
-        let align = if s.align > min_align { s.align } else { min_align }
-        let bytes = s.bytes.clone()
-        if s.hdr {
-            for _ in 0u64..8u64 { bytes.push(0u8) }
-        }
-        let relocs = x64_const_relocs(s.ptrs, names)
-        out.push(blood.dev_x64.StandaloneConst { name: sym, align, bytes, relocs })
-    }
-    let root_name = compiler.sym_ident(compiler.unit_sym_text(input.sym))
-    if input.zeroed {
-        let m = compiler.nominal_unit_module(input.types, input.structs, input.enums, 1u64)
-        let memo = compiler.abi_memo_for(m, target)
-        let sa = compiler.type_size_align(m, mut memo, input.ty)
-        out.push(blood.dev_x64.StandaloneConst { name: root_name, align: input.align, size: sa.size, zeroed: true })
-    } else {
-        let relocs = x64_const_relocs(input.ptrs, names)
-        out.push(blood.dev_x64.StandaloneConst { name: root_name, align: input.align, bytes: input.bytes, relocs })
-    }
-    .Ok(out)
 }
 
 /// Verify `units` can be published as a self-contained static ELF64 without the
@@ -186,7 +134,7 @@ priv fn x64_collect_const_blobs(
         for ri in 0..rows.len() {
             let row_idx = all_rows.len()
             all_rows.push(rows[ri].clone())
-            let blobs = match x64_const_unit_blobs(rows[ri]) {
+            let blobs = match compiler.x64_const_unit_blobs(rows[ri]) {
                 .Ok(items) => items
                 .Err(why) => return .Err(why)
             }

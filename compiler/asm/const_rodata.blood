@@ -1,0 +1,86 @@
+/// Shared read-only constant layout for direct x64 object emitters.
+namespace compiler
+
+priv fn x64_const_relocs(ptrs: Vec<compiler.ConstPtr>, names: Map<str, str>) -> Vec<blood.dev_x64.StandaloneConstReloc> {
+    let relocs: Vec<blood.dev_x64.StandaloneConstReloc> = Vec.with_capacity(ptrs.len())
+    for p in ptrs {
+        let target = names.get_cloned(p.sym) ?? compiler.sym_ident(p.sym)
+        relocs.push(blood.dev_x64.StandaloneConstReloc { at: p.at, target: .Const(target), addend: 0i64 })
+    }
+    relocs
+}
+
+/// Lower one validated `ConstShardRow` into standalone read-only blobs (scoped string
+/// literals, scoped side globals, and the root constant), matching `const_unit_rows`
+/// layout: NUL-terminated `align 1` strings, 8-byte trailing zero guard and
+/// `max(align, BUF_DATA_ALIGN)` on `hdr` side rows, and `max(align, 1)` on headerless `cell` side rows.
+pub fn x64_const_unit_blobs(row: blood.emit.ConstShardRow) -> Result<Vec<blood.dev_x64.StandaloneConst>, str> {
+    let input = match (try compiler.check_const_unit_input(row.input.clone())) {
+        .Ok(checked) => checked
+        .Err(compiler.BodyGap { reason }) => return .Err("invalid const ${row.name}: $reason")
+    }
+    let .Some(target) = compiler.target_from_triple(input.target) else {
+        return .Err("unknown const target ${input.target}")
+    }
+    if !(target is .X86_64Linux || target is .X86_64None) { return .Err("non-x64 const target ${input.target}") }
+    let names = Map.new<str, str>()
+    if input.strings.len() > 0u64 || input.side.len() > 0u64 {
+        let scope = compiler.derive_hex64("blood.x64.const.private.v1", row.name)
+        for s in input.strings {
+            if names.contains(s.sym) { return .Err("duplicate local const symbol ${s.sym} in ${row.name}") }
+            names.insert_str_view(s.sym, ".u_${scope}_${compiler.sym_ident(s.sym)}")
+        }
+        for s in input.side {
+            if names.contains(s.sym) { return .Err("duplicate local const symbol ${s.sym} in ${row.name}") }
+            names.insert_str_view(s.sym, ".u_${scope}_${compiler.sym_ident(s.sym)}")
+        }
+    }
+    let out: Vec<blood.dev_x64.StandaloneConst> = Vec.with_capacity(input.strings.len() + input.side.len() + 1u64)
+    for s in input.strings {
+        let sym = names.get_cloned(s.sym) ?? compiler.sym_ident(s.sym)
+        let raw = std.bytes.of_str(s.text)
+        raw.push(0u8)
+        out.push(blood.dev_x64.StandaloneConst { name: sym, align: 1u64, bytes: raw })
+    }
+    for s in input.side {
+        let sym = names.get_cloned(s.sym) ?? compiler.sym_ident(s.sym)
+        let min_align = if s.hdr { compiler.BUF_DATA_ALIGN } else { 1u64 }
+        let align = if s.align > min_align { s.align } else { min_align }
+        let bytes = s.bytes.clone()
+        if s.hdr {
+            for _ in 0u64..8u64 { bytes.push(0u8) }
+        }
+        let relocs = x64_const_relocs(s.ptrs, names)
+        out.push(blood.dev_x64.StandaloneConst { name: sym, align, bytes, relocs })
+    }
+    let root_name = compiler.sym_ident(compiler.unit_sym_text(input.sym))
+    if input.zeroed {
+        let m = compiler.nominal_unit_module(input.types, input.structs, input.enums, 1u64)
+        let memo = compiler.abi_memo_for(m, target)
+        let sa = compiler.type_size_align(m, mut memo, input.ty)
+        out.push(blood.dev_x64.StandaloneConst { name: root_name, align: input.align, size: sa.size, zeroed: true })
+    } else {
+        let relocs = x64_const_relocs(input.ptrs, names)
+        out.push(blood.dev_x64.StandaloneConst { name: root_name, align: input.align, bytes: input.bytes, relocs })
+    }
+    .Ok(out)
+}
+
+/// Append standalone const blobs to an object image's `.rodata`, preserving each blob's
+/// alignment and materializing const-to-const `Abs64` relocations for the ELF writer.
+pub fn const_rodata_append(mut img: ObjImage, consts: Vec<blood.dev_x64.StandaloneConst>) fails { ObjError } {
+    for c in consts {
+        let at = align_up(img.rodata.len(), c.align) ?? fail ObjError.Overflow
+        for _ in img.rodata.len()..at { img.rodata.push(0u8) }
+        img.symbols.push(ObjSymDef { name: c.name.clone(), kind: .Global, section: .Rodata, at })
+        if c.zeroed {
+            for _ in 0..c.size { img.rodata.push(0u8) }
+        } else {
+            img.rodata.push_bytes(c.bytes.view_of())
+        }
+        for r in c.relocs {
+            let .Const(target) = r.target else { fail ObjError.UnsupportedReloc }
+            img.relocs.push(RelocSite { section: .Rodata, at: at + r.at, symbol: target.clone(), kind: .Abs64, addend: r.addend })
+        }
+    }
+}

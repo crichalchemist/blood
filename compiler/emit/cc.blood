@@ -85,6 +85,8 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
             out.push("-mgeneral-regs-only")
             out.push("-fno-pic")
             out.push("-fno-pie")
+            out.push("-ffreestanding")
+            out.push("-fno-stack-protector")
         } else if pt.is_elf() {
             out.push("-fPIC")
         }

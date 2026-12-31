@@ -1365,6 +1365,9 @@ priv fn dev_image_for(mut cs: blood.query.QuerySession, move contract: DevContra
 /// [[DevProviderProbe]] so a caller that skips the eager pre-probe under
 /// [[dev_x64_no_cc_modes]] captures it right before provider fallback.
 pub fn dev_selection_image(mut cs: blood.query.QuerySession, product: blood_core.Product, link: blood.query.LinkInputs, purpose: blood.drive_core.EmitPurpose, opts: ConductBuildOptions, identity: BinaryIdentity, path: str, sources: Map<blood.link.UnitId, compiler.UnitSource>, move package: DevPackage) -> Option<DevPublished> needs { std.os.Libc, std.sys.Fs, DevProviderProbe } fails { EmitFault } {
+    if dev_x64_bare_candidate(purpose, link.request.target, opts) {
+        return .Some(emit_bare_x64(mut cs, product, link, opts, path, sources, identity.emitter.clone())?)
+    }
     let start = std.rt.monotonic_ns()
     let strict = dev_strict(opts.strict)
     let .Some(backend) = dev_image_backend(purpose, link.request.target, opts, strict)? else { return .None }

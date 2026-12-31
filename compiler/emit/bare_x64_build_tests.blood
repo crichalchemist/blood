@@ -1,0 +1,57 @@
+/// Host-independent bare x86-64 static build lane tests.
+namespace blood.emit
+
+priv fn bx_restore_backend(saved: str) needs { std.os.Libc } {
+    blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", saved)
+}
+
+test "bare x64 candidate follows explicit backend and build-shape gates" {
+    provide { std.os.Libc } {
+        let saved = blood.drive_core.env_text("BLOOD_DEV_BACKEND")
+        defer { bx_restore_backend(saved) }
+        let target = "x86_64-unknown-none"
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "")
+        assert dev_backend_explicit() is .None
+        assert dev_x64_bare_candidate(.Dev, target, ConductBuildOptions {})
+        assert !dev_x64_bare_candidate(.Dev, "x86_64-unknown-linux-gnu", ConductBuildOptions {})
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        assert dev_backend_explicit() is .Some(.X64)
+        assert dev_x64_bare_candidate(.Dev, target, ConductBuildOptions {})
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        assert dev_backend_explicit() is .Some(.Llvm)
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions {})
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "arm64")
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions {})
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "unknown")
+        assert dev_backend_explicit() is .Some(.Llvm)
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions {})
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "")
+        assert !dev_x64_bare_candidate(.Test, target, ConductBuildOptions {})
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions { symbols: true })
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions { locate: compiler.LocateMode.Lines })
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions { kind: blood.drive_core.LinkKind.StaticLib })
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions { emit_header: .Some("kernel.h") })
+        assert !dev_x64_bare_candidate(.Dev, target, ConductBuildOptions { sanitizer: compiler.Sanitizer.Address })
+    }
+}
+
+test "bare const rodata materializes aligned symbols and relocations" {
+    let img = compiler.ObjImage { target: .X86_64, text: [0x90u8], rodata: [], symbols: [], relocs: [] }
+    compiler.const_rodata_append(mut img, [
+        blood.dev_x64.StandaloneConst {
+            name: "const_a",
+            align: 8u64,
+            bytes: [1u8, 2u8],
+            relocs: [blood.dev_x64.StandaloneConstReloc { at: 0u64, target: .Const("const_b"), addend: 0i64 }],
+        },
+        blood.dev_x64.StandaloneConst { name: "const_b", align: 8u64, bytes: [3u8] },
+    ])?
+    assert img.rodata.len() == 9u64
+    assert img.symbols.len() == 2u64
+    assert img.symbols[0].name == "const_a" && img.symbols[0].section is .Rodata && img.symbols[0].at == 0u64
+    assert img.symbols[1].name == "const_b" && img.symbols[1].at == 8u64
+    assert img.relocs.len() == 1u64
+    assert img.relocs[0].section is .Rodata && img.relocs[0].kind is .Abs64 && img.relocs[0].symbol == "const_b"
+    let obj = compiler.elf64_object(img)?
+    assert obj.len() > 0u64
+}

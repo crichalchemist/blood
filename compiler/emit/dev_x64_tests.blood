@@ -397,9 +397,9 @@ test "standalone x64: x64_const_unit_blobs lowers strings, side rows, zeroed blo
             strings: [],
         },
     }
-    let .Ok(b1) = x64_const_unit_blobs(row1) else { return assert false }
-    let .Ok(b2) = x64_const_unit_blobs(row2) else { return assert false }
-    let .Ok(bz) = x64_const_unit_blobs(row_z) else { return assert false }
+    let .Ok(b1) = compiler.x64_const_unit_blobs(row1) else { return assert false }
+    let .Ok(b2) = compiler.x64_const_unit_blobs(row2) else { return assert false }
+    let .Ok(bz) = compiler.x64_const_unit_blobs(row_z) else { return assert false }
     assert b1.len() == 4u64 && b2.len() == 2u64 && bz.len() == 1u64
     // String is NUL-terminated at align 1; hdr side row gets 8 trailing zero guard bytes; headerless cell keeps its own alignment.
     let want_hi: Vec<u8> = [104u8, 105u8, 0u8]

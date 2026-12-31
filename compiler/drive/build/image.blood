@@ -26,11 +26,15 @@ fn qv2_native(cmd: Command, target: str) -> bool needs { std.os.Libc } {
     // Test invocation, its selection, its receipt and its native child. A state ABI or a C header
     // asks for a link the direct image backends do not publish, so those builds take the
     // receipt-and-link path.
-    let .Build { dev: true, strip_blame: false, emit_ir: false, kind: .Executable, state_type, emit_header, sanitizer: compiler.Sanitizer.None, opt, .. } = cmd else { return false }
+    let .Build { dev, strip_blame: false, emit_ir: false, kind: .Executable, state_type, emit_header, sanitizer: compiler.Sanitizer.None, opt, .. } = cmd else { return false }
     if state_type is .Some(_) || emit_header is .Some(_) { return false }
     if opt is .Some(lvl) && blood.drive_core.opt_level_is_optimized(lvl) { return false }
     let opts = blood.emit.ConductBuildOptions { symbols: cmd is .Build { symbols: true, .. } }
-    blood.emit.dev_x64_candidate(.Dev, target, opts) || blood.emit.dev_arm64_candidate(.Dev, target, opts)
+    if dev {
+        return blood.emit.dev_x64_candidate(.Dev, target, opts) || blood.emit.dev_arm64_candidate(.Dev, target, opts)
+    }
+    // A non-dev build for the bare target is the static kernel lane, not the hosted dev image.
+    blood.emit.dev_x64_bare_candidate(.Dev, target, opts)
 }
 
 /// The one native image a selected product may answer with, on either target and from either

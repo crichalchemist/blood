@@ -1,0 +1,74 @@
+/// End-to-end normal build coverage for the bare x86-64 static lane.
+namespace blood.drive
+
+test "a normal bare x86_64 build links direct Blood and c_sources without the hosted JIT lane" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-bp-bare-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved.clone()) }
+        let saved_env = bp_save_env(["BLOOD_DEV_BACKEND", "BLOOD_BARE_LINKER_SCRIPT"])
+        defer { bp_restore_env(saved_env) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let out = "$dir/out/kernel.elf"
+        let linker = "$dir/linker.ld"
+        bp_write("$root/package.blood", "Package {\n  name: \"app\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"_start\", \"kernel_entry\"]\n    common: Link { c_sources: [\"src/start.s\"] }\n  } }\n}\n")?
+        bp_write("$root/main.blood", "namespace app;\n@export(\"kernel_entry\") pub fn kernel_entry(entry_rsp: u64) {\n    let _ = entry_rsp\n}\n")?
+        bp_write("$root/src/start.s", ".text\n.globl _start\n.type _start,@function\n_start:\n    xorl %edi, %edi\n    call kernel_entry\n    hlt\n.size _start, .-_start\n")?
+        bp_write(linker, "OUTPUT_FORMAT(\"elf64-x86-64\")\nENTRY(_start)\nSECTIONS {\n  . = 0xffffffff80000000;\n  .text : { *(.text*) }\n  .rodata : { *(.rodata*) }\n  .data : { *(.data*) }\n  .bss : { *(.bss*) COMMON }\n  . = ALIGN(16);\n  __blood_bare_heap_start = .;\n  . += 65536;\n  __blood_bare_heap_end = .;\n  /DISCARD/ : { *(.comment*) *(.note*) }\n}\n")?
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "")
+        blood.drive_core.host_setenv("BLOOD_BARE_LINKER_SCRIPT", linker)
+        let cmd = Command.Build { entry: "app.kernel_entry", out: out.clone(), target: "x86_64-unknown-none" }
+        assert qv2_native(cmd.clone(), "x86_64-unknown-none")
+        assert bp_build(db, root, cmd)? == 0
+        let bytes = std.sys.Fs.read(out)?
+        let .Some(file) = binfmt.parse_elf64(bytes.view_of()) else { assert false; return }
+        assert file.ehdr.e_type == binfmt.ET_EXEC
+        assert file.ehdr.e_machine == binfmt.EM_X86_64
+        assert binfmt.elf64_find_symbol(bytes.view_of(), file, "_start") is .Some(_)
+        assert binfmt.elf64_find_symbol(bytes.view_of(), file, "kernel_entry") is .Some(_)
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        assert !qv2_native(Command.Build { entry: "app.kernel_entry", out: out.clone(), target: "x86_64-unknown-none" }, "x86_64-unknown-none")
+    }
+}
+
+test "a normal bare x86_64 build materializes global consts into the linked image" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-bp-bare-x64-consts")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved.clone()) }
+        let saved_env = bp_save_env(["BLOOD_DEV_BACKEND", "BLOOD_BARE_LINKER_SCRIPT"])
+        defer { bp_restore_env(saved_env) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let out = "$dir/out/kernel.elf"
+        let linker = "$dir/linker.ld"
+        bp_write("$root/package.blood", "Package {\n  name: \"app\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"_start\", \"kernel_entry\"]\n    common: Link { c_sources: [\"src/start.s\"] }\n  } }\n}\n")?
+        bp_write("$root/main.blood", "namespace app;\nconst WORDS: [u8; 16] = [98u8, 97u8, 114u8, 101u8, 45u8, 114u8, 111u8, 100u8, 97u8, 116u8, 97u8, 45u8, 109u8, 97u8, 114u8, 107u8]\nfn consume(x: u8) {\n    let _ = x\n}\n@export(\"kernel_entry\") pub fn kernel_entry(entry_rsp: u64) {\n    consume(WORDS[entry_rsp % 16u64])\n}\n")?
+        bp_write("$root/src/start.s", ".text\n.globl _start\n.type _start,@function\n_start:\n    xorl %edi, %edi\n    call kernel_entry\n    hlt\n.size _start, .-_start\n")?
+        bp_write(linker, "OUTPUT_FORMAT(\"elf64-x86-64\")\nENTRY(_start)\nSECTIONS {\n  . = 0xffffffff80000000;\n  .text : { *(.text*) }\n  .rodata : { *(.rodata*) }\n  .data : { *(.data*) }\n  .bss : { *(.bss*) COMMON }\n  . = ALIGN(16);\n  __blood_bare_heap_start = .;\n  . += 65536;\n  __blood_bare_heap_end = .;\n  /DISCARD/ : { *(.comment*) *(.note*) }\n}\n")?
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "")
+        blood.drive_core.host_setenv("BLOOD_BARE_LINKER_SCRIPT", linker)
+        let cmd = Command.Build { entry: "app.kernel_entry", out: out.clone(), target: "x86_64-unknown-none" }
+        assert qv2_native(cmd.clone(), "x86_64-unknown-none")
+        assert bp_build(db, root, cmd)? == 0
+        let bytes = std.sys.Fs.read(out)?
+        let .Some(file) = binfmt.parse_elf64(bytes.view_of()) else { assert false; return }
+        assert file.ehdr.e_type == binfmt.ET_EXEC
+        let needle: Vec<u8> = [98u8, 97u8, 114u8, 101u8, 45u8, 114u8, 111u8, 100u8, 97u8, 116u8, 97u8, 45u8, 109u8, 97u8, 114u8, 107u8]
+        let hay = bytes.view_of()
+        let found = false
+        if hay.len() >= needle.len() {
+            for i in 0u64..(hay.len() - needle.len() + 1u64) {
+                let ok = true
+                for j in 0u64..needle.len() {
+                    if hay[i + j] != needle[j] { ok = false; break }
+                }
+                if ok { found = true; break }
+            }
+        }
+        assert found
+    }
+}

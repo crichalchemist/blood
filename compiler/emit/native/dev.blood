@@ -91,6 +91,14 @@ pub fn dev_backend_from_env() -> DevBackend needs { std.os.Libc } {
     .Llvm
 }
 
+/// The explicit environment backend choice, or `.None` when `BLOOD_DEV_BACKEND` is unset.
+/// Unknown and LLVM-family spellings both count as LLVM for bare-target routing.
+pub fn dev_backend_explicit() -> Option<DevBackend> needs { std.os.Libc } {
+    let raw = blood.drive_core.env_text("BLOOD_DEV_BACKEND")
+    if raw.trim() == "" { return .None }
+    .Some(dev_backend_of(raw) ?? .Llvm)
+}
+
 pub fn dev_arm64_requested(purpose: blood.drive_core.EmitPurpose, target: str, remarks: bool, backend: DevBackend) -> bool {
     if backend != .Arm64 || remarks || !(purpose is .Dev || purpose is .Test) { return false }
     compiler.target_from_triple(target) is .Some(.Aarch64MacOs)
