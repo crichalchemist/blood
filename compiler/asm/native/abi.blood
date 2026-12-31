@@ -186,10 +186,42 @@ fn NativeCode.signature(mut c: NativeCode, m: BirModule, abi: FnAbi, tys: Vec<u3
     if entry is .Closure { p.env = .Some(p.lane(false, 8)) }
     p
 }
+pub fn x64_export_gap(m: BirModule, mut memo: AbiMemo, f: BirFunction, name: str) -> Option<str> {
+    if f.signal_safe { return .Some("a signal_safe @export lowers through LLVM") }
+    if checks_requires(f) { return .Some("x86-64 @export with requires is not supported") }
+    let plan = match try classify_export_signature(m, f, name) {
+        .Ok(plan) => plan
+        .Err(ExportFault { reason }) => return .Some(reason)
+    }
+    for param in plan.params {
+        match param {
+            .Scalar { scalar } => {
+                if scalar is .F16 | .F32 | .F64 { return .Some("x86-64 @export float parameters are not supported") }
+            }
+            .Bool | .ScalarPtr { .. } | .BoolPtr | .StructPtr { .. } | .Handle { .. } => ()
+            .EnumTag { .. } | .EnumTagPtr { .. } | .StructVal { .. } | .Slice { .. } | .TargetInt { .. } => {
+                return .Some("x86-64 @export supports only scalar, pointer, and unit signatures")
+            }
+        }
+    }
+    match plan.ret {
+        .Void | .Bool | .Handle { .. } => .None
+        .Scalar { scalar } => {
+            if scalar is .F16 | .F32 | .F64 { return .Some("x86-64 @export float return is not supported") }
+            .None
+        }
+        .StructVal { .. } => .Some("x86-64 @export aggregate return is not supported")
+        .EnumTag { .. } | .TargetInt { .. } => .Some("x86-64 @export supports only scalar, pointer, and unit signatures")
+    }
+}
+
 fn NativeCode.fn_sig(mut c: NativeCode, m: BirModule, f: BirFunction) -> NativeSig fails { NativeGap } {
     if f.export_name is .Some(name) {
-        if c.x86() { fail NativeGap.Call(.ExportNeedsWrapper) }
-        a64l_export_gate(m, mut c.memo, f, name, if c.on is .Aarch64MacOs { .AppleArm64 } else { .Aapcs64 })?
+        if c.x86() {
+            if x64_export_gap(m, mut c.memo, f, name) is .Some(reason) { fail NativeGap.Call(.ExportGate(reason)) }
+        } else {
+            a64l_export_gate(m, mut c.memo, f, name, if c.on is .Aarch64MacOs { .AppleArm64 } else { .Aapcs64 })?
+        }
     }
     let abi = callee_abi(m, mut c.memo, f.def, f)
     c.signature(m, abi, [p.ty for p in f.params], f.return_type, if f.export_name is .Some { .Export } else { .Blood })?

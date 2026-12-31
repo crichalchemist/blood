@@ -471,6 +471,13 @@ priv fn native_image_mode(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on
         } else {
             native_lookup_sym(mut c, syms, d)
         }
+        if c.x86() && f.export_name is .Some(export) {
+            symbols.push(ObjSymDef { name: export.clone(), kind: .Global, section: .Text, at })
+            if supplied is .Some(alias) && alias != export {
+                symbols.push(ObjSymDef { name: alias.clone(), kind: .Global, section: .Text, at })
+            }
+            continue
+        }
         let name = if c.x86() { x64_symbol(m, move supplied, d) } else {
             let label = supplied ?? (f.export_name.clone() ?? continue)
             arm64_symbol(target, label)

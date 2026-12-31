@@ -153,13 +153,16 @@ pub fn dev_ret_gap(m: compiler.BirModule, mut memo: compiler.AbiMemo, ty: u32) -
     }
 }
 
-/// One signature's parity: `@export` needs a C wrapper this backend does not write, and a
-/// `requires` takes its caller's name and site as two trailing arguments. A `fails` body is no
+/// One signature's parity: x86 `@export` uses the direct x64 export gate; other targets keep the
+/// C-wrapper refusal. A `requires` takes its caller's name and site as two trailing arguments. A `fails` body is no
 /// exception: its result enum is the declared return type and crosses like any other enum, on the
 /// same `return_abi` the LLVM object reads. Every parameter and the return must then cross the way
 /// LLVM `fastcc` crosses them, including a split register/stack argument.
-pub fn dev_sig_gap(m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction) -> Option<str> {
-    if f.export_name is Option.Some { return Option<str>.Some { value: "an @export function needs a C wrapper" } }
+pub fn dev_sig_gap_for(m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction, on: compiler.LlvmTarget) -> Option<str> {
+    if f.export_name is Option.Some(name) {
+        if compiler.target_profile(on).arch is compiler.TargetArch.X86_64 { return compiler.x64_export_gap(m, mut memo, f, name) }
+        return Option<str>.Some { value: "an @export function needs a C wrapper" }
+    }
     for p in f.params {
         match dev_param_gap(m, mut memo, p) {
             Option.Some(why) => return Option<str>.Some(why),
@@ -167,6 +170,10 @@ pub fn dev_sig_gap(m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compile
         }
     }
     dev_ret_gap(m, mut memo, f.return_type)
+}
+
+pub fn dev_sig_gap(m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.BirFunction) -> Option<str> {
+    dev_sig_gap_for(m, mut memo, f, .Aarch64MacOs)
 }
 
 /// Whether every boundary `uin` crosses is one LLVM and this backend cross identically: the unit's

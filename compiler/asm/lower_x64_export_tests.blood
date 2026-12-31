@@ -1,0 +1,90 @@
+/// x86-64 direct `@export` signature gates and exact linker symbols.
+namespace compiler
+
+priv fn xe_unit_inst(dst: u32) -> BirInst {
+    xt_inst(BirOp.Const { dst, value: BirLiteral.Unit })
+}
+
+priv fn xe_param(name: str, slot: u32, ty: u32) -> BirParam {
+    BirParam { name: name.clone(), slot, ty, convention: ParamConvention.Read }
+}
+
+priv fn xe_unit_fn(def: u32, move export: str, move params: Vec<BirParam>, move slots: Vec<BirSlot>) -> BirFunction {
+    let b0 = xt_block(0, [xe_unit_inst(0)], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    xt_fn(def, .Some(export), params, 0, slots, [0], [b0])
+}
+
+priv fn xe_symbol_at(img: ObjImage, name: str) -> Option<u64> {
+    for symbol in img.symbols {
+        if symbol.name == name && symbol.kind is .Global && symbol.section is .Text { return .Some(symbol.at) }
+    }
+    .None
+}
+
+test "x86_64 export accepts scalar entry and ISR dispatch symbols" {
+    let m = xt_base()
+    let entry = xe_unit_fn(0, "kernel_entry", [xe_param("value", 0, 1)], [xt_slot(0, "value", 1, .ParamValue)])
+    let isr = xe_unit_fn(1, "dw_isr_dispatch", [
+        xe_param("vector", 0, 1), xe_param("error", 1, 1), xe_param("frame", 2, 1),
+    ], [
+        xt_slot(0, "vector", 1, .ParamValue), xt_slot(1, "error", 1, .ParamValue), xt_slot(2, "frame", 1, .ParamValue),
+    ])
+    m.functions.push(BirFunctionEntry { def: 0, function: entry })
+    m.functions.push(BirFunctionEntry { def: 1, function: isr })
+    let img = lower_kernel_x64(m, [0u32, 1u32], [
+        AsmSymbol { def: 0, symbol: "internal_kernel_entry" },
+        AsmSymbol { def: 1, symbol: "internal_isr_dispatch" },
+    ], .None, .X86_64None, .BareNoRedZone)?
+    let .Some(entry_at) = xe_symbol_at(img, "kernel_entry") else { assert false; return }
+    let .Some(entry_alias) = xe_symbol_at(img, "internal_kernel_entry") else { assert false; return }
+    let .Some(isr_at) = xe_symbol_at(img, "dw_isr_dispatch") else { assert false; return }
+    let .Some(isr_alias) = xe_symbol_at(img, "internal_isr_dispatch") else { assert false; return }
+    assert entry_at == entry_alias
+    assert isr_at == isr_alias
+    assert xe_symbol_at(img, "C:kernel_entry") is .None
+}
+
+test "x86_64 export accepts scalar, pointer, bool, and unit signatures" {
+    let m = xt_base()
+    let f = xe_unit_fn(0, "daywalker_export", [
+        xe_param("word", 0, 1), xe_param("flag", 1, 2),
+        BirParam { name: "ptr", slot: 2, ty: 1, convention: ParamConvention.Inout },
+    ], [
+        xt_slot(0, "word", 1, .ParamValue), xt_slot(1, "flag", 2, .ParamValue), xt_slot(2, "ptr", 1, .ParamBorrow),
+    ])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let bare = lower_kernel_x64(m.clone(), [0u32], [], .None, .X86_64None, .BareNoRedZone)?
+    let hosted = lower_kernel_x64(m, [0u32], [], .None, .X86_64Linux, .Hosted)?
+    assert xe_symbol_at(bare, "daywalker_export") is .Some(_)
+    assert xe_symbol_at(hosted, "daywalker_export") is .Some(_)
+}
+
+test "x86_64 export refuses aggregates, HFA, and requires with named gaps" {
+    let m = xt_base()
+    m.structs.push(BirStructDef { def: 0, fields: [
+        BirField { name: "lo", ty: 1 }, BirField { name: "hi", ty: 1 },
+    ], field_ranges: [] })
+    let pair_ty: u32 = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: 0 })
+    let aggregate = xt_fn(0, .Some("pair_export"), [], pair_ty, [], [pair_ty], [xt_res([], 0)])
+    let aggregate_module = m.clone()
+    aggregate_module.functions.push(BirFunctionEntry { def: 0, function: aggregate })
+    let .Err(aggregate_gap) = (try lower_kernel_x64(aggregate_module, [0u32], [], .None, .X86_64None, .BareNoRedZone)) else { assert false; return }
+    assert aggregate_gap is .Call(.ExportGate(_))
+
+    let f32_ty: u32 = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.F32 })
+    let floating = xt_fn(0, .Some("float_export"), [], f32_ty, [], [f32_ty], [xt_res([], 0)])
+    let float_module = m.clone()
+    float_module.functions.push(BirFunctionEntry { def: 0, function: floating })
+    let .Err(float_gap) = (try lower_kernel_x64(float_module, [0u32], [], .None, .X86_64Linux, .Hosted)) else { assert false; return }
+    assert float_gap is .Call(.ExportGate(_))
+
+    let required = xe_unit_fn(0, "requires_export", [], [])
+    required.blocks[0].term = BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, origin: Option<u32>.None }
+    let required_module = xt_base()
+    required_module.functions.push(BirFunctionEntry { def: 0, function: required })
+    let .Err(requires_gap) = (try lower_kernel_x64(required_module, [0u32], [], .None, .X86_64Linux, .Hosted)) else { assert false; return }
+    let .Call(.ExportGate(reason)) = requires_gap else { assert false; return }
+    assert reason.contains("requires")
+}

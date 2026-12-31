@@ -1910,14 +1910,14 @@ pub fn x64_fixture(i: u64) -> Vec<ObjImage> fails { NativeGap } {
     out
 }
 
-test "x64 refuses C exports in standalone and resident images even with a supplied symbol" {
+test "x64 accepts scalar C exports in standalone and resident images with the exact symbol" {
     let m = xt_base()
     let f = xt_fn(0, .Some("entry"), [], 1, [], [1], [xt_res([xt_const(0, .U64, 7)], 0)])
     m.functions.push(BirFunctionEntry { def: 0, function: f })
-    let obj = try lower_x64_image(m.clone(), [0], [])
-    match obj { .Err(gap) => assert NativeGap.text(gap, .X86_64Linux) == "x64: an @export function needs a C wrapper", .Ok(_) => assert false }
-    let dev = try lower_dev_x64(move m, 0, [AsmSymbol { def: 0, symbol: "entry" }], NativeProgram { owner: "entry" }, .X86_64Linux)
-    match dev { .Err(gap) => assert NativeGap.text(gap, .X86_64Linux) == "x64: an @export function needs a C wrapper", .Ok(_) => assert false }
+    let obj = lower_x64_image(m.clone(), [0], [])?
+    assert obj.symbols.len() == 1u64 && obj.symbols[0].name == "entry"
+    let dev = lower_dev_x64(move m, 0, [AsmSymbol { def: 0, symbol: "entry" }], NativeProgram { owner: "entry" }, .X86_64Linux)?
+    assert dev.symbols.len() == 1u64 && dev.symbols[0].name == "entry"
 }
 
 test "x64 rejects a 2 GiB projected field offset behind a thin view" {

@@ -105,6 +105,17 @@ priv fn nd_gap(m: compiler.BirModule, mut memo: compiler.AbiMemo, f: compiler.Bi
     dev_sig_gap(m, mut memo, f) is Option.Some(_)
 }
 
+test "dev export parity allows scalar x86 exports and preserves arm64 refusal" {
+    let m = compiler.empty_module()
+    m.types.push(compiler.BirTypeNode.Unit)
+    let f = nd_fn(0, [], 0, [], [], [])
+    f.export_name = .Some("scalar_export")
+    let memo = compiler.abi_memo(m)
+    assert dev_sig_gap_for(m, mut memo, f, .X86_64Linux) is .None
+    assert dev_sig_gap_for(m, mut memo, f, .X86_64None) is .None
+    assert dev_sig_gap_for(m, mut memo, f, .Aarch64MacOs) is .Some("an @export function needs a C wrapper")
+}
+
 priv fn nd_ext_unit() -> compiler.UnitInput fails { compiler.BodyGap } {
     let callee_syms = compiler.UnitFnSyms {
         fn_sym: compiler.unit_sym("@nd_ext_callee")?, unit_name: "nd_ext_callee",
