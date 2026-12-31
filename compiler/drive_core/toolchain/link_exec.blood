@@ -25,7 +25,7 @@ pub struct LinkReceipt {
 pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     let started_ns = std.rt.monotonic_ns()
     let target = plan.target
-    if target.is_bare_x64() { return link_bare_x64_objects(plan, inputs, started_ns)? }
+    if target.is_x86_64_none() { return link_bare_x64_objects(plan, inputs, started_ns)? }
     let raw_cc = cc_path.clone()
     let resolved_cc = cc_resolve_for_target(cc_path, target)
     // The plan's LTO and PGO switches come from the compile's identity (`link_package`); here they

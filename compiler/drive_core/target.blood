@@ -142,7 +142,7 @@ pub fn Target.is_wasm(t: Target) -> bool {
 
 /// Whether `t` is the freestanding bare-metal x86-64 target (`x86_64-unknown-none`).
 @budget(max_heap_allocs: 0)
-pub fn Target.is_bare_x64(t: Target) -> bool {
+pub fn Target.is_x86_64_none(t: Target) -> bool {
     t.llvm_target() is compiler.LlvmTarget.X86_64None
 }
 

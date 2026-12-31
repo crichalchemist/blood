@@ -77,7 +77,7 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
     let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
     if cc_target_resolved(target) is Option.Some { value: pt } {
         for f in target_forward_flags(pt.profile()) { out.push(f.clone()) }
-        if pt.is_bare_x64() {
+        if pt.is_x86_64_none() {
             // The kernel image is non-PIC at the higher-half base, uses the kernel code model,
             // keeps the red zone off, and forbids SSE/MMX/AVX registers entirely.
             out.push("-mcmodel=kernel")

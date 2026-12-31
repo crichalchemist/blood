@@ -449,14 +449,14 @@ test "bare-x64 x86_64-unknown-none profile is freestanding ELF with SysV64 and k
     assert p.spelling() == "bare-x64" && p.triple() == "x86_64-unknown-none"
     assert p.exe_ext() == "" && p.dylib_ext() == ".so" && p.test_bin_ext() == ".bin"
     assert shard_layout(LlvmTarget.X86_64None) == shard_layout(LlvmTarget.X86_64Linux)
-    assert target_from_name_or_triple("bare-x64") == .Some(TargetSpec.bare_x64())
-    assert target_from_name_or_triple("  x86_64-unknown-none  ") == .Some(TargetSpec.bare_x64())
+    assert target_from_name_or_triple("bare-x64") == .Some(TargetSpec.x86_64_none())
+    assert target_from_name_or_triple("  x86_64-unknown-none  ") == .Some(TargetSpec.x86_64_none())
     assert target_from_triple("x86_64-unknown-none") == Option.Some(LlvmTarget.X86_64None)
-    assert TargetSpec.bare_x64().llvm_target() == LlvmTarget.X86_64None
-    assert TargetSpec.bare_x64().triple() == "x86_64-unknown-none"
-    assert TargetSpec.bare_x64().env() == ParsedEnv.None
+    assert TargetSpec.x86_64_none().llvm_target() == LlvmTarget.X86_64None
+    assert TargetSpec.x86_64_none().triple() == "x86_64-unknown-none"
+    assert TargetSpec.x86_64_none().env() == ParsedEnv.None
     assert tp_pack_roundtrip(p)? == p
-    assert tp_spec_pack_roundtrip(TargetSpec.bare_x64())? == TargetSpec.bare_x64()
+    assert tp_spec_pack_roundtrip(TargetSpec.x86_64_none())? == TargetSpec.x86_64_none()
     for bad in ["x86_64-unknown-wasm", "wasm32-unknown-none", "x86_64-unknown-unknown", "x86_64-pc-none", "x86_64-unknown-none-gnu", "x86_64-none"] {
         assert target_from_triple(bad) is Option.None
     }

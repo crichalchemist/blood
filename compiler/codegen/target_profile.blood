@@ -593,7 +593,7 @@ pub fn TargetSpec.windows(arch: NativeArch) -> TargetSpec { .Windows(arch) }
 
 pub fn TargetSpec.wasm32(env: WasmEnv) -> TargetSpec { .Wasm32(env) }
 
-pub fn TargetSpec.bare_x64() -> TargetSpec { .BareX64 }
+pub fn TargetSpec.x86_64_none() -> TargetSpec { .BareX64 }
 
 /// The default `TargetSpec` for an `LlvmTarget` (Linux maps to glibc).
 pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
@@ -616,7 +616,7 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64Watchos => TargetSpec.apple_app(.WatchOs(.Device)),
         .Aarch64WatchosSimulator => TargetSpec.apple_app(.WatchOs(.Simulator)),
         .Aarch64Android => .Android,
-        .X86_64None => TargetSpec.bare_x64(),
+        .X86_64None => TargetSpec.x86_64_none(),
     }
 }
 
