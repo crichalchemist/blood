@@ -14,8 +14,6 @@ on:
 
 permissions:
   contents: write
-  # Upstream dev updates .github/workflows/*, so pushes need workflow-file write.
-  workflows: write
 
 jobs:
   sync-main:
@@ -29,6 +27,11 @@ jobs:
         with:
           fetch-depth: 0
           ref: main
+          # Pushes that touch .github/workflows/* need a token with workflows:write;
+          # the default GITHUB_TOKEN can never hold it. Set the FORK_SYNC_TOKEN secret
+          # (fine-grained PAT: contents:write + workflows:write on this repo). Without
+          # it, runs fail closed at push time whenever workflow files change upstream.
+          token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
       - name: Fetch upstream
         run: |
           git remote add upstream https://github.com/anomalyco/blood.git
@@ -47,6 +50,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: dev
+          token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
       - name: Fetch upstream
         run: |
           git remote add upstream https://github.com/anomalyco/blood.git
