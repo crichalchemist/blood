@@ -131,6 +131,12 @@ fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: Freestanding
         ]),
         ("ok", [
             "store i64 %next, ptr @__blood_wasm_bump, align 8",
+            "%ha = load i64, ptr @__blood_heap_allocs, align 8",
+            "%ha1 = add i64 %ha, 1",
+            "store i64 %ha1, ptr @__blood_heap_allocs, align 8",
+            "%hb = load i64, ptr @__blood_heap_bytes, align 8",
+            "%hb1 = add i64 %hb, %sz",
+            "store i64 %hb1, ptr @__blood_heap_bytes, align 8",
             "%hdr = inttoptr i64 %blk to ptr",
             "store i64 %sz, ptr %hdr, align 8",
             "%user = add i64 %blk, 16",
@@ -527,6 +533,22 @@ fn bare_x64_freestanding_ir(rt: RtInput, target: LlvmTarget, pages: Freestanding
     for name in trap_names {
         push_ir_fn(mut out, "define ${link}void @${name}() #1", [
             ("entry", ["call void @llvm.trap()", "unreachable"]),
+        ])
+        out.push("\n")
+    }
+    // Direct-backend budget/step counters: pointer getters over the zero-initialized globals, so
+    // `@budget` frame setup and perf counters link in a freestanding image with no TLS provider.
+    let counter_getters: [(str, str); 6] = [
+        ("blood_dev_heap_allocs_address", "__blood_heap_allocs"),
+        ("blood_dev_heap_bytes_address", "__blood_heap_bytes"),
+        ("blood_dev_heap_deadline_address", "__blood_heap_deadline"),
+        ("blood_dev_buffer_copies_address", "__blood_buffer_copies"),
+        ("blood_dev_copy_deadline_address", "__blood_copy_deadline"),
+        ("blood_dev_steps_left_address", "__blood_steps_left"),
+    ]
+    for (getter, global) in counter_getters {
+        push_ir_fn(mut out, "define ${link}ptr @${getter}() #0", [
+            ("entry", ["ret ptr @${global}"]),
         ])
         out.push("\n")
     }

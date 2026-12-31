@@ -714,7 +714,7 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .PerfCounter { dst, counter } => c.perf(b, dst, counter)?
         .CurrentTid { dst } => c.singleton(b, dst, .Tid)?
         .MonotonicNs { dst } | .WallNs { dst } => {
-            if !b.dev { fail NativeGap.Op(if op is .WallNs { NativeOpGap.WallNs } else { NativeOpGap.MonotonicNs }) }
+            if !b.dev || b.bare { fail NativeGap.Op(if op is .WallNs { NativeOpGap.WallNs } else { NativeOpGap.MonotonicNs }) }
             if c.bytes(b, dst)? != 8 { fail NativeGap.Layout(b.ty(dst)) }
             let name = if op is .WallNs { "wall_ns" } else { "monotonic_ns" }
             c.call_sym("blood_dev_$name")

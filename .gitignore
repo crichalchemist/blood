@@ -5,6 +5,8 @@
 !/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/sweep/
+/.claude/*
+/.gemini/*
 *.db
 *.db-*
 target/

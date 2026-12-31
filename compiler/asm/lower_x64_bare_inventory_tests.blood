@@ -1,0 +1,184 @@
+/// Bare x86-64 op-inventory tests: every kernel/core feature the Daywalker kernel uses lowers
+/// through the direct bare backend with plain linker symbols (no `C:` dev import prefix, no GOT
+/// slot) and zero `NativeGap`s; features with no freestanding provider fail closed with a named
+/// gap instead of an unresolved link symbol.
+namespace compiler
+
+priv fn inv_assert_plain(img: ObjImage) {
+    for r in img.relocs {
+        assert !r.symbol.starts_with("C:")
+        assert !(r.kind is .GotPcRel)
+    }
+    for s in img.symbols {
+        assert !s.name.starts_with("C:")
+    }
+}
+
+priv fn inv_has_reloc(img: ObjImage, symbol: str, kind: RelocKind) -> bool {
+    for r in img.relocs {
+        if r.symbol == symbol && r.kind == kind { return true }
+    }
+    false
+}
+
+priv fn inv_sig(move symbol: str, kind: FfiKind, move params: Vec<CParam>, ret: CRet) -> CSignature {
+    CSignature { symbol, kind, params, ret, errno: false, variadic_from: Option.None, callbacks: [] }
+}
+
+priv fn inv_lower(move m: BirModule, move syms: Vec<AsmSymbol>) -> ObjImage fails { NativeGap } {
+    lower_kernel_x64(m, [0u32], syms, .Some(NativeProgram { owner: "t.inventory" }), .X86_64None, .BareNoRedZone)?
+}
+
+test "bare inventory: extern C calls and libc helpers use plain PLT32 symbols" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: inv_sig("dw_cli", .Plain, [], CRet.Void), args: [] }),
+        kf_const(1, BirScalar.U64, 16),
+        kf_inst(BirOp.RtAlloc { dst: 2, size: 1 }),
+        kf_inst(BirOp.RtFree { addr: 2 }),
+    ], BirTerminator.Return { value: 2, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [0, 1, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = match (try inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])) {
+        .Ok(i) => i
+        .Err(gap) => { dbg(gap.text(.X86_64None)); assert false; return }
+    }
+    inv_assert_plain(img)
+    assert inv_has_reloc(img, "dw_cli", RelocKind.Plt32)
+    assert inv_has_reloc(img, "malloc", RelocKind.Plt32)
+    assert inv_has_reloc(img, "free", RelocKind.Plt32)
+    assert img.symbols.len() == 1u64 && img.symbols[0].name == "kernel_entry"
+}
+
+test "bare inventory: @c_symbol data externs are plain PC-relative address loads" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: inv_sig("limine_requests", .Address, [], CRet.Handle { nullable: false }), args: [] }),
+    ], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])?
+    inv_assert_plain(img)
+    assert inv_has_reloc(img, "limine_requests", RelocKind.Pc32)
+}
+
+test "bare inventory: indirect C calls go through registers with only plain support relocs" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 0x1000),
+        kf_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: inv_sig("smoke_fn", .Indirect, [CParam.Int { scalar: .U64 }], CRet.Void), args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        kf_const(2, BirScalar.U64, 0),
+    ], BirTerminator.Return { value: 2, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1, 0, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = match (try inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])) {
+        .Ok(i) => i
+        .Err(gap) => { dbg(gap.text(.X86_64None)); assert false; return }
+    }
+    inv_assert_plain(img)
+    // The callee crosses in a register: no relocation may name it. Null-check trap and rodata
+    // pool relocs are plain linker symbols defined by the freestanding runtime.
+    assert !inv_has_reloc(img, "smoke_fn", RelocKind.Plt32)
+    assert !inv_has_reloc(img, "smoke_fn", RelocKind.Pc32)
+}
+
+test "bare inventory: raw pointer loads and stores lower without gaps" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 0x1000),
+        kf_const(1, BirScalar.U64, 0),
+        kf_inst(BirOp.RtLoadU64 { dst: 2, base: 0, off: 1 }),
+        kf_inst(BirOp.RtStoreU64 { base: 0, off: 1, val: 2 }),
+    ], BirTerminator.Return { value: 2, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1, 1, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])?
+    inv_assert_plain(img)
+    assert img.relocs.len() == 0u64
+}
+
+test "bare inventory: atomic compare-exchange and fence lower to locked GPR instructions" {
+    let m = kf_base()
+    m.types.push(BirTypeNode.Tuple { items: [1, 2] })
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 0xb9),
+        kf_store(0, 0),
+        kf_inst(BirOp.AtomicAddr { dst: 1, place: BirPlace { root: 0, projections: [] } }),
+        kf_const(2, BirScalar.U64, 4),
+        kf_const(3, BirScalar.U64, 0xb9),
+        kf_const(4, BirScalar.U64, 0x5a),
+        kf_inst(BirOp.AtomicCmpXchg { dst: 5, target: AtomTarget.Addr { addr: 1 }, expected: 3, desired: 4, width: AtomWidth.U64, ok: 2, fail_order: 2 }),
+        kf_inst(BirOp.AtomicFence { order: 2 }),
+        kf_load(6, 0),
+    ], BirTerminator.Return { value: 6, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [kf_slot(0, "cell", 1, BirSlotKind.Local)], [1, 1, 1, 1, 1, 3, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = match (try inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])) {
+        .Ok(i) => i
+        .Err(gap) => { dbg(gap.text(.X86_64None)); assert false; return }
+    }
+    inv_assert_plain(img)
+    let locked = false
+    for byte in img.text {
+        if byte == 0xF0u8 { locked = true }
+    }
+    assert locked
+}
+
+test "bare inventory: @budget(max_heap_allocs: 0) frames call the counter getters as plain symbols" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 7),
+    ], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1], [b0])
+    f.budget = .Some(BirBudget { max_buffer_copies: Option<u64>.None, max_heap_allocs: Option.Some(0u64), max_steps: Option<u64>.None })
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])?
+    inv_assert_plain(img)
+    assert inv_has_reloc(img, "blood_dev_heap_allocs_address", RelocKind.Plt32)
+    assert inv_has_reloc(img, "blood_dev_heap_deadline_address", RelocKind.Plt32)
+}
+
+test "bare inventory: checked division traps call plain __blood_trap_ symbols" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 10),
+        kf_store(0, 0),
+        kf_load(1, 0),
+        kf_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: BirBinOp.IntDivChecked, lhs: 1, rhs: 0 }),
+    ], BirTerminator.Return { value: 2, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [kf_slot(0, "seed", 1, BirSlotKind.Local)], [1, 1, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let img = inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])?
+    inv_assert_plain(img)
+    let trapped = false
+    for r in img.relocs {
+        if r.symbol.starts_with("__blood_trap_") && r.kind is .Plt32 { trapped = true }
+    }
+    assert trapped
+}
+
+test "bare inventory: TLS singletons and host clocks fail closed with named gaps" {
+    let m = kf_base()
+    let b0 = kf_block(0, [
+        kf_inst(BirOp.CurrentTid { dst: 0 }),
+    ], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let .Err(gap) = (try inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])) else { assert false; return }
+    assert gap is .Op(.NoTlsProvider)
+    let m2 = kf_base()
+    let c0 = kf_block(0, [
+        kf_inst(BirOp.MonotonicNs { dst: 0 }),
+    ], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let f2 = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1], [c0])
+    m2.functions.push(BirFunctionEntry { def: 0, function: f2 })
+    let .Err(clock_gap) = (try inv_lower(m2, [AsmSymbol { def: 0, symbol: "kernel_entry" }])) else { assert false; return }
+    assert clock_gap is .Op(.MonotonicNs)
+}
+
+test "bare inventory: float ops keep their named refusal" {
+    let wire = kf_float_wire()
+    let .Err(gap) = (try inv_lower(wire.module, [AsmSymbol { def: 0, symbol: "kernel_float" }])) else { assert false; return }
+    assert gap is .Op(.FloatBinary)
+}

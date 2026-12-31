@@ -92,3 +92,35 @@ test "existing wasm32-unknown-unknown freestanding runtime output is byte-for-by
         assert fx_hash(ir) == 4650527644811986840u64
     }
 }
+
+test "emit_bare_x64_rt_ir exposes direct-backend budget counter getters and counts bare allocations" {
+    provide { std.os.Libc } {
+        let ir = fx_input(RtMode.Resident).emit_bare_x64_rt_ir()?
+        let getters: [str; 6] = [
+            "blood_dev_heap_allocs_address",
+            "blood_dev_heap_bytes_address",
+            "blood_dev_heap_deadline_address",
+            "blood_dev_buffer_copies_address",
+            "blood_dev_copy_deadline_address",
+            "blood_dev_steps_left_address",
+        ]
+        for name in getters {
+            assert ir.contains("define hidden ptr @${name}()")
+        }
+        assert ir.contains("ret ptr @__blood_heap_allocs")
+        assert ir.contains("ret ptr @__blood_heap_bytes")
+        assert ir.contains("ret ptr @__blood_heap_deadline")
+        assert ir.contains("ret ptr @__blood_buffer_copies")
+        assert ir.contains("ret ptr @__blood_copy_deadline")
+        assert ir.contains("ret ptr @__blood_steps_left")
+        let alloc = ir.split("define internal noalias ptr @__blood_bare_alloc(i64 %size, i64 %align) #0 {")
+        assert alloc.len() == 2u64
+        let body = alloc[1].split("\n}\n")
+        assert body.len() >= 2u64
+        assert body[0].contains("load i64, ptr @__blood_heap_allocs")
+        assert body[0].contains("store i64")
+        assert body[0].contains("@__blood_heap_allocs,")
+        assert body[0].contains("load i64, ptr @__blood_heap_bytes")
+        assert body[0].contains("@__blood_heap_bytes,")
+    }
+}
