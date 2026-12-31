@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write
+  # Upstream dev updates .github/workflows/*, so pushes need workflow-file write.
+  workflows: write
 
 jobs:
   sync-main:
