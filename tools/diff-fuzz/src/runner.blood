@@ -714,22 +714,28 @@ priv fn first_mismatch_index(runs: [ModeRun], slot: u64) -> Option<u64> {
 }
 
 /// Returns a deterministic mismatch kind tag (e.g. "value_vs_value", "value_vs_trap"),
-/// or `""` when every backend agrees for `slot`.
+/// or `""` when every backend agrees for `slot` or a timeout makes the slot a non-verdict.
 pub fn slot_mismatch_kind(runs: [ModeRun], slot: u64) -> str {
+    if slot_any_timeout(runs, slot) { return "" }
     let .Some(i) = first_mismatch_index(runs, slot) else { return "" }
     "${outcome_tag(runs[0u64].outcomes[slot])}_vs_${outcome_tag(runs[i].outcomes[slot])}"
 }
 
-/// Returns a deterministic mismatch signature preserving trap kinds and crash subclasses
-/// (e.g. "value:0_vs_crash:asan_heap-use-after-free"), or `""` when every backend agrees for `slot`.
+/// Returns a deterministic mismatch signature preserving values, trap kinds, and crash subclasses
+/// (e.g. "value:0_vs_crash:asan_heap-use-after-free"), or `""` when every backend agrees or a timeout
+/// makes the slot a non-verdict.
 pub fn slot_mismatch_signature(runs: [ModeRun], slot: u64) -> str {
+    if slot_any_timeout(runs, slot) { return "" }
     let .Some(i) = first_mismatch_index(runs, slot) else { return "" }
     "${outcome_signature(runs[0u64].outcomes[slot])}_vs_${outcome_signature(runs[i].outcomes[slot])}"
 }
 
 pub fn slot_is_verdict(runs: [ModeRun], slot: u64) -> bool {
     if runs.len() == 0u64 { return false }
-    outcome_is_verdict(runs[0u64].outcomes[slot])
+    for run in runs {
+        if !outcome_is_verdict(run.outcomes[slot]) { return false }
+    }
+    true
 }
 
 pub fn slot_any_timeout(runs: [ModeRun], slot: u64) -> bool {

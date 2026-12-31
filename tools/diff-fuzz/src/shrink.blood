@@ -431,6 +431,50 @@ priv fn save_repro(
     (blood_path, json_path)
 }
 
+/// Which advisory template scope to render for a saved finding.
+@derive(Copy, Eq)
+pub enum AdvisoryKind {
+    Ownership,
+    ExportUnwind,
+}
+
+/// Extracts the short commit hash from a `blood --version` line such as
+/// `blood 0.0.26 (#9278c48e, store vintage #33f2e756)`, or returns `""`.
+pub fn commit_sha_from_version(blood_version: str) -> str {
+    let start: u64 = 0u64
+    let found: bool = for i in 0u64..blood_version.len() {
+        if blood_version.byte(i) == '(' && i + 1u64 < blood_version.len() && blood_version.byte(i + 1u64) == '#' {
+            start = i + 2u64
+            break true
+        }
+    } else { false }
+    if !found { return "" }
+    let end: u64 = start
+    while end < blood_version.len() {
+        let c = blood_version.byte(end)
+        if c == ',' || c == ')' || c == ' ' || c == '\t' || c == '\n' { break }
+        end = end + 1u64
+    }
+    let token = blood_version[start..end].clone()
+    if token.len() < 7u64 { return "" }
+    for i in 0u64..token.len() {
+        let c = token.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return "" }
+    }
+    token
+}
+
+/// Prefers the checkout's `git rev-parse HEAD` result and falls back to the compiler's
+/// `blood --version` commit token when diff-fuzz runs outside a Git checkout.
+pub fn resolve_commit_sha(git_sha: str, blood_version: str) -> str {
+    let g = git_sha.trim()
+    if g.len() > 0u64 && g != "unknown" { return g.clone() }
+    let from_version = commit_sha_from_version(blood_version)
+    if from_version.len() > 0u64 { return from_version }
+    "unknown"
+}
+
 /// Formats a draft GitHub security advisory markdown report for a reproducer.
 pub fn render_advisory_md(
     seed: u64,
@@ -443,19 +487,36 @@ pub fn render_advisory_md(
     source_file: str,
     orig_lines: u64,
     shrunk_lines: u64,
+    kind: AdvisoryKind,
 ) -> str {
+    let title = match kind {
+        .Ownership => "Safe-code ownership escape",
+        .ExportUnwind => "@export trap-recovery finding",
+    }
+    let component = match kind {
+        .Ownership => "`compiler/own/` (TODO: pinpoint exact pass)",
+        .ExportUnwind => "`std/rt/` or `compiler/llvm/` (TODO: pinpoint exact trap-recovery pass)",
+    }
+    let expected = match kind {
+        .Ownership => "rejected by `blood check` / `compiler/own/` (or identical safe result across modes).",
+        .ExportUnwind => "the `@export` cdylib builds and runs under ASan/UBSan with the trap recorded and no skipped cleanup or crash.",
+    }
+    let pass_hint = match kind {
+        .Ownership => "TODO (`compiler/own/...`)",
+        .ExportUnwind => "TODO (`std/rt/...` or `compiler/llvm/...`)",
+    }
     let out = ""
-    out.push("# Draft Security Advisory: Safe-code ownership escape (seed ${seed})\n\n")
+    out.push("# Draft Security Advisory: ${title} (seed ${seed})\n\n")
     out.push("> Submit privately via https://github.com/anomalyco/blood/security/advisories/new.\n\n")
-    out.push("- **Component:** `compiler/own/` (TODO: pinpoint exact pass)\n")
+    out.push("- **Component:** ${component}\n")
     out.push("- **Blood version:** `${blood_version}`\n")
     out.push("- **Commit SHA:** `${commit_sha}`\n")
     out.push("- **OS / arch:** `${os_arch}`\n")
     out.push("- **Failure signature:** `${signature}`\n")
     out.push("- **Shrunk size:** ${orig_lines} -> ${shrunk_lines} lines (`${source_file}`)\n\n")
     out.push("## Reproduction\n\n```sh\n${repro_cmd}\n```\n\n")
-    out.push("## Observed vs. expected\n\n- **Observed:** `${observed}`\n- **Expected:** rejected by `blood check` / `compiler/own/` (or identical safe result across modes).\n\n")
-    out.push("## Root cause & fix branch\n\n- **Pass:** TODO (`compiler/own/...`)\n- **Fix branch:** TODO (`crichalchemist/blood` topic branch)\n")
+    out.push("## Observed vs. expected\n\n- **Observed:** `${observed}`\n- **Expected:** ${expected}\n\n")
+    out.push("## Root cause & fix branch\n\n- **Pass:** ${pass_hint}\n- **Fix branch:** TODO (`crichalchemist/blood` topic branch)\n")
     out
 }
 
@@ -471,11 +532,12 @@ pub fn save_advisory(
     observed: str,
     orig_lines: u64,
     shrunk_lines: u64,
+    kind: AdvisoryKind,
 ) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let source_file = "repro-seed-${seed}.blood"
     let adv_path = std.path.join(out_dir, "advisory-seed-${seed}.md")
-    let md = render_advisory_md(seed, signature, blood_version, commit_sha, os_arch, repro_cmd, observed, source_file, orig_lines, shrunk_lines)
+    let md = render_advisory_md(seed, signature, blood_version, commit_sha, os_arch, repro_cmd, observed, source_file, orig_lines, shrunk_lines, kind)
     std.sys.write_text(adv_path, md)?
     adv_path
 }

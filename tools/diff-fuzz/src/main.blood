@@ -193,11 +193,13 @@ priv fn init_fuzz_context(ownership: bool, compiler_cmd: str, driver_path: str) 
             seen_sigs: Vec.new(),
         }
     }
+    let blood_version = detect_blood_version(driver_path)
+    let commit_sha = resolve_commit_sha(detect_commit_sha(), blood_version)
     FuzzContext {
         ownership: true,
         compiler_cmd: compiler_cmd.clone(),
-        blood_version: detect_blood_version(driver_path),
-        commit_sha: detect_commit_sha(),
+        blood_version,
+        commit_sha,
         os_arch: detect_host_os_arch(),
         seen_sigs: Vec.new(),
     }
@@ -316,6 +318,7 @@ priv fn run_single_seed(
             adv_obs,
             orig_l,
             shrunk_l,
+            .Ownership,
         )?
     }
     let (bp, jp) = save_repro(dest, seed, repro_kind, shrunk)?
