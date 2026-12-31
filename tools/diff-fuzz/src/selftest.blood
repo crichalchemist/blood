@@ -51,9 +51,9 @@ priv fn check_mismatch_detection() -> bool {
         ModeRun { mode: .Vm, exit_status: "code(1)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [Outcome.Value { value: "10" }], raw_details: [""] },
         ModeRun { mode: .Scrub, exit_status: "timed_out", timed_out: true, parse_error: "", stdout: "", stderr: "", outcomes: [Outcome.Timeout], raw_details: [""] },
     ]
-    if slot_mismatch_kind(r_to_mixed, 0u64) != "" { return false }
-    if slot_mismatch_signature(r_to_mixed, 0u64) != "" { return false }
-    if slot_is_verdict(r_to_mixed, 0u64) { return false }
+    if slot_mismatch_kind(r_to_mixed, 0u64) != "value_vs_timeout" { return false }
+    if slot_mismatch_signature(r_to_mixed, 0u64) != "value:10_vs_timeout" { return false }
+    if !slot_is_verdict(r_to_mixed, 0u64) { return false }
     if !slot_any_timeout(r_to_mixed, 0u64) { return false }
     let runs = [r_vm, r_nat]
     if slot_mismatch_kind(runs, 0u64) != "" { return false }

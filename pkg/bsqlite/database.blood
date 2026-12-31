@@ -103,10 +103,10 @@ pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.c
 /// indexes as consistent with their tables (enabling index-only `COUNT(*)` and
 /// DML/FK secondary-index seeks). Strictly for caller-vouched local databases;
 /// never use on untrusted or attacker-controlled files.
-/// `PRAGMA integrity_check` checks live B-trees and secondary index contents,
-/// not full freelist or page ownership (`prove_free`); use standard
-/// `Database.open_writer` (full writer admission) when full freelist and
-/// page-ownership verification is required. Uses an all-zero hash key;
+/// `PRAGMA integrity_check` checks live B-trees, column `NOT NULL`/`STRICT`
+/// rules, secondary index contents, the freelist, and full page ownership
+/// (outside `auto_vacuum` headers); use `Database.open_writer` to verify
+/// upfront on open and refresh. Uses an all-zero hash key;
 /// `Database.open_writer_trusted_with_key` takes your own.
 pub fn Database.open_writer_trusted(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_writer_trusted_with_key(path, scratch, default_hash_key())?
@@ -233,6 +233,25 @@ pub fn Database.set_clock_wall_ns(mut db: Database, wall_ns: i64) {
 /// Unset behaves as UTC (zero offset).
 pub fn Database.set_zone_offset_s(mut db: Database, offset_s: i64) {
     db.session.pager.zone_offset_s = .Some(offset_s)
+}
+
+/// Set or replace the 32-byte ChaCha20 seed backing SQL `random()` and
+/// `randomblob()` on this connection, wiping any prior key and resetting the
+/// stream counter. Unseeded connections fail `random()` and `randomblob()` with
+/// `Error.UnseededRandom`. Fails with `Error.Io` when poisoned and `Error.ResourceLimit`
+/// if the shared handle table cannot allocate a slot.
+pub fn Database.set_random_seed(mut db: Database, seed: [u8; 32]) fails { Error } {
+    if db.session.pager.phase is .Poisoned { fail Error.Io }
+    set_pager_random_seed(mut db.session.pager, seed)?
+}
+
+/// Seed SQL `random()` and `randomblob()` on this connection with 32 fresh bytes
+/// drawn from `std.sys.Random`. Fails with `Error.Io` when poisoned, when
+/// `std.sys.Random.bytes` fails, or when it returns a length other than 32, and
+/// with `Error.ResourceLimit` if the shared handle table cannot allocate a slot.
+pub fn Database.seed_random(mut db: Database) needs { std.sys.Random } fails { Error } {
+    if db.session.pager.phase is .Poisoned { fail Error.Io }
+    seed_pager_random(mut db.session.pager)?
 }
 
 /// Configure the busy timeout (truncated toward zero to milliseconds, clamped to 0..2^31-1).

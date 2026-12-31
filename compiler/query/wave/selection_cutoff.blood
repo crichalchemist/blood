@@ -66,7 +66,7 @@ priv fn can_selection_cutoff(
     wave: Wave,
     request: QueryRequest,
 ) -> bool needs { std.sys.Fs } fails { QueryFault } {
-    if !wave.selection || wave.reconcile || wave.bake_consts { return false }
+    if !wave.selection || wave.reconcile || !(wave.bake.mode is .Off) { return false }
     if !(cache.mode is .Incremental) || !(wave.publication is .WhenClean) { return false }
     if request.collect_dependencies || request.copy_answers { return false }
     if cache.options_changed || cache.instance_changed || cache.seed is .Some(_) { return false }
@@ -206,8 +206,8 @@ priv fn collect_prior_outputs(
                 if wave.affected.contains(dep) && !wave.computed.contains(dep) { return .None }
                 let key = output_key(dep, facet)
                 let removed = dep.subject is .Member(id) && wave.removed.contains(id)
-                if seed_obs && !removed && !high_read(mut cache, false, .Output(key))? {
-                    seed_prior_output_obs(mut wave.obs, key, foreign, seen, ref)
+                if seed_obs && !removed {
+                    seed_prior_output_obs(mut cache, mut wave.obs, key, task, foreign, seen, ref)?
                 }
                 let _ = out.providers.insert(dep)
                 if !out.seen.contains(key) { out.outputs.push(key) }

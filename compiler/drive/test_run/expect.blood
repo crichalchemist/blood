@@ -16,9 +16,9 @@ priv const EXPECT_DIFF_MAX_LINES: u64 = 80
 /// [[expect_plan_records]], and literal matching in [[expect_rewrite_source]].
 @derive(Eq)
 pub struct ExpectRecord {
-    file: str
-    line: u64
-    got: str
+    pub file: str
+    pub line: u64
+    pub got: str
     pub want: str = ""
 }
 
@@ -33,30 +33,30 @@ pub enum ExpectParseLine {
 /// Outcome of scanning one `.Failed` observation's `stderr` for framed, `\n`-terminated records.
 @derive(Eq)
 pub struct ExpectStderrScan {
-    records: Vec<ExpectRecord> = []
-    malformed: Vec<str> = []
+    pub records: Vec<ExpectRecord> = []
+    pub malformed: Vec<str> = []
 }
 
 /// Records, warnings, and honesty flags harvested from a `K2Receipt` before rewriting files.
 pub struct ExpectHarvest {
-    records: Vec<ExpectRecord> = []
-    warnings: Vec<str> = []
-    any_failed: bool = false
-    all_failed_expect_only: bool = true
-    clear_output: Vec<u64> = []
+    pub records: Vec<ExpectRecord> = []
+    pub warnings: Vec<str> = []
+    pub any_failed: bool = false
+    pub all_failed_expect_only: bool = true
+    pub clear_output: Vec<u64> = []
 }
 
 /// Deduplicated, conflict-free update sites sorted by `(file asc, line desc, want asc)`.
 pub struct ExpectPlan {
-    edits: Vec<ExpectRecord> = []
-    warnings: Vec<str> = []
+    pub edits: Vec<ExpectRecord> = []
+    pub warnings: Vec<str> = []
 }
 
 /// Result of patching one source file's text in memory.
 pub struct ExpectRewrite {
-    text: str
-    updated: u64 = 0u64
-    warnings: Vec<str> = []
+    pub text: str
+    pub updated: u64 = 0u64
+    pub warnings: Vec<str> = []
 }
 
 priv struct ExpectPendingEdit {
@@ -866,9 +866,9 @@ pub fn expect_check_sealed_digest(
 }
 
 /// Harvest expect mismatch records exclusively from `.Failed` observations in `receipt`.
-/// Non-`.Failed` observations (`.Complete`, `.Skipped`, `.Timeout`, `.Crash`, `.Gap`, `.Drift`) and refused
-/// choices never yield rewrites, while their captured `stdout`/`stderr` are still scheduled for
-/// clearing when `show_output` is false.
+/// Non-`.Failed` observations (`.Complete`, `.Skipped`, `.Timeout`, `.Crash`, `.Gap`, `.Drift`),
+/// refused choices, and implicit-replay `.Failed` choices never yield rewrites, while their
+/// captured `stdout`/`stderr` are still scheduled for clearing when `show_output` is false.
 pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) -> ExpectHarvest {
     let out = ExpectHarvest {
         all_failed_expect_only: receipt.refusals.len() == 0u64 && !receipt.stopped,
@@ -886,6 +886,15 @@ pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) 
             .Failed => {
                 out.any_failed = true
                 let scan = expect_scan_stderr(obs.stderr)
+                if choice.implicit_replay {
+                    // Match cli_parse.blood: --update cannot rewrite snapshots from a replay.
+                    out.all_failed_expect_only = false
+                    if scan.records.len() > 0u64 || scan.malformed.len() > 0u64 {
+                        let why = "cannot update from a replayed failing seed"
+                        out.warnings.push("expect update skipped (${choice.name}): ${why}")
+                    }
+                    continue
+                }
                 let choice_markers: u64 = 0u64
                 let choice_malformed = scan.malformed.len()
                 for rec in scan.records {

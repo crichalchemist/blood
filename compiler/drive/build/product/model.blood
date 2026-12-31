@@ -107,9 +107,9 @@ struct BuildClosure {
     files: Option<Vec<BuildClosureFile>>
     /// Service definitions present in `prog.sigs` (checked against `apple_objc` on snapshot advance).
     services: Vec<blood_core.DefId> = []
-    /// Signature-derived `apple_objc` bit (`emit_sigs_bind_objc(prog.sigs)`) recorded when
-    /// `installed` was built; direct-`provide` unit calls ride `defs` (and `files` on borrowed
-    /// evaluations).
+    /// Signature-derived `apple_objc` bit (`emit_sigs_bind_objc(prog.sigs)` on Darwin, `false`
+    /// off Darwin) recorded when `installed` was built; direct-`provide` unit calls ride `defs`
+    /// (and `files` on borrowed evaluations).
     apple_objc: bool = false
 }
 
@@ -203,13 +203,15 @@ struct BuildProduct {
 @derive(Copy, Eq)
 priv enum CcCapture { Off, Record }
 
-/// Matched `PATH` entry, canonicalized executable path, and content digest of a compiler driver.
-/// Keeping both `matched` and `resolved` binds `$0`-sensitive wrappers or symlinks in distinct
-/// `PATH` directories as well as symlink retargeting to identical bytes elsewhere.
+/// Matched `PATH` entry, canonicalized executable path, Darwin driver kind (direct vs `xcrun`
+/// shim), and content digest of a compiler driver. Keeping `matched`, `resolved`, and `driver_kind`
+/// binds `$0`-sensitive wrappers or symlinks in distinct `PATH` directories as well as symlink
+/// retargeting to identical bytes elsewhere or between a Darwin shim and its real driver.
 @derive(Eq, bind.Pack)
 priv struct ObservedLinkDriver {
     priv matched: str
     priv resolved: str
+    priv driver_kind: blood.emit.DarwinDriverKind
     priv digest: blood.Hash
 }
 
@@ -224,19 +226,27 @@ priv struct ObservedBuildCc {
 /// Resolve and hash the `cc_path` driver used to compile and link.
 /// Callers invoke this only on unfrozen, cache-enabled runs so memo writes stay gated.
 priv fn observe_link_driver(cc_path: str) -> Option<ObservedLinkDriver> needs { std.os.Libc } {
+    observe_link_driver_in(cc_path, host_darwin_shim_dir())
+}
+
+/// Like [[observe_link_driver]], with an explicit Darwin shim directory for hermetic testing.
+priv fn observe_link_driver_in(
+    cc_path: str,
+    darwin_shim_dir: Option<str>,
+) -> Option<ObservedLinkDriver> needs { std.os.Libc } {
     let style = blood.drive_core.host_path_style()
     let extra = if style is .Windows { blood.drive_core.windows_llvm_dirs() } else { [] }
     let pathext = if style is .Windows { blood.drive_core.env_text("PATHEXT") } else { "" }
     let matched = blood.drive_core.host_tool_find_in_path_with(
         cc_path, blood.drive_core.env_text("PATH"), pathext, extra, style,
     ) ?? return .None
-    let resolved = k2_resolve_cc_path(matched) ?? return .None
+    let (resolved, driver_kind) = resolve_cc_driver(matched, darwin_shim_dir) ?? return .None
     let digest = k2_cc_digest_with(resolved, true) ?? return .None
-    .Some(ObservedLinkDriver { matched, resolved, digest })
+    .Some(ObservedLinkDriver { matched, resolved, driver_kind, digest })
 }
 
 /// Finalize the observed compiler identity after [[build_product_link]], requiring the `cc_path`
-/// driver to resolve to the same matched path, canonical path, and digest before and after linking.
+/// driver to resolve to the same matched path, canonical path, driver kind, and digest before and after linking.
 priv fn finish_observed_cc(
     cc_path: str,
     cc: blood.emit.CcIdentity,
@@ -444,7 +454,7 @@ fn build_product_recipe(spec: blood.emit.NativeLinkSpec, cc_path: str, cc: blood
     bind.Pack.pack(kind, mut bytes.items)
     bind.Pack.pack(blood.emit.obj_receipt_purpose_tag(purpose), mut bytes.items)
     bind.Pack.pack(spec, mut bytes.items)
-    blood_core.digest("blood.drive.artifact-recipe.v5", bytes)
+    blood_core.digest("blood.drive.artifact-recipe.v6", bytes)
 }
 
 fn build_product_resolve(
@@ -506,7 +516,7 @@ fn build_product_spec(mut disk: blood.drive_core.Disk, root_key: str, saved: Bui
     // the empty spec for .Dylib, matching qv2_host_roots exactly.
     let parsed_t = (try blood.drive_core.Target.parse_or_host(target)).ok() ?? return .None
     let link_target = if target == "" { blood.drive_core.host_target_triple() } else { target.clone() }
-    let l = (try blood.drive_core.pkg_native_validated(mut disk, root_key, saved.path, link_target, symbols_cache, false)).ok() ?? return .None
+    let l = (try blood.drive_core.pkg_native_validated(mut disk, root_key, saved.path, link_target, symbols_cache, false, .Offline)).ok() ?? return .None
     let resolved = blood.emit.native_link_from_spec(move l)
     if kind is .Dylib { return .Some(blood.emit.NativeLinkSpec {}) }
     if !parsed_t.is_wasm() { return .Some(resolved) }

@@ -39,3 +39,10 @@ Branch-local record of confirmed implementation gaps. Keep entries small and evi
 - **Evidence:** `README.md` lists neither `--ownership`, `--export-unwind`, `asan-dev`, `asan-rel`, nor `scrub`; its layout section omits `own_gen.blood` and `export_unwind.blood`.
 - **Impact:** the documented CLI, examples, exit behavior, and source layout differ from the implementation.
 - **Done when:** the README covers both modes, all accepted modes and flags, their exit semantics, and the new source owners.
+- **Status:** closed 2026-12-31 — README documents both modes, all eight `--modes` values, the flags table, ownership exit semantics, and the `own_gen.blood`/`export_unwind.blood` layout entries.
+
+### GAP-007: Timeout mismatch semantics now follow upstream, not the branch's earlier non-verdict rule
+
+- **Evidence:** the branch originally guarded `slot_mismatch_kind`/`slot_mismatch_signature` in `src/runner.blood` so any per-slot timeout forced a non-verdict. Upstream's batch-only preservation logic and tests (merged 2026-12-31) treat a differential timeout as a `value_vs_timeout` mismatch with a saved `batch_only:value_vs_timeout` reproducer. The guard was removed and the branch tests (`r_to_mixed` assertions, Tier 2 scrub timeout test) were retargeted to upstream's taxonomy.
+- **Impact:** a timeout in one backend with a verdict in another now counts as a mismatch and saves a reproducer; only unanimous timeouts stay non-verdicts. Future upstream merges keep this semantics without test edits.
+- **Done when:** upstream changes the taxonomy itself; revisit if the ownership corpus starts drowning in timeout reproducers (then propose the change upstream instead of re-localizing it).

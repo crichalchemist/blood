@@ -201,22 +201,25 @@ test "prune_dead_branches empties dead variant arm and folds switch to jump" {
 }
 
 test "prune_dead_branches keeps arms for constructed variants, roots, and exports" {
-    let (_, made) = KnownFixture.run(true, [2])?
-    assert made.is_empty()
-    let (_, passed) = KnownFixture.run(false, [0, 2])?
-    assert passed.is_empty()
-    let exp = KnownFixture.show()
-    exp.export_name = .Some("c_show")
-    let units: Vec<LinkUnit> = [
-        KnownFixture.lu(1, exp, [2])?,
-        KnownFixture.lu(2, KnownFixture.deep(), [])?,
-        KnownFixture.lu(3, KnownFixture.main(false), [1])?,
-    ]
-    let roots: Vec<u64> = [2]
     let consts: Vec<KnownConst> = []
-    assert prune_dead_branches(
-        mut units, roots.view_of(), consts.view_of(), KnownFixture.noms(),
-    ).is_empty()
+    let cases: [(bool, bool, Vec<u64>); 3] = [
+        (true, false, [2, 3]),
+        (false, false, [0, 2, 3]),
+        (false, true, [2, 3]),
+    ]
+    for (both, exported, roots) in cases {
+        let show = KnownFixture.show()
+        if exported { show.export_name = .Some("c_show") }
+        let units: Vec<LinkUnit> = [
+            KnownFixture.lu(1, show, [2])?,
+            KnownFixture.lu(2, KnownFixture.deep(), [])?,
+            KnownFixture.lu(3, KnownFixture.main(both), [1])?,
+            KnownFixture.ctrl(99)?,
+        ]
+        assert prune_dead_branches(
+            mut units, roots.view_of(), consts.view_of(), KnownFixture.noms(),
+        ) == [3]
+    }
 }
 
 test "prune_dead_branches propagates constant param and drops now-uninit slot drop" {
@@ -417,7 +420,7 @@ test "prune_dead_branches opens types on Deref, Index, UnionField writes and Uni
 }
 
 test "prune_dead_branches never turns empty made on a live switch or tag branch into a trap" {
-    let roots: Vec<u64> = [2]; let consts: Vec<KnownConst> = []
+    let roots: Vec<u64> = [2, 3]; let consts: Vec<KnownConst> = []
     // `BufGet` yields `.Any` of `Pick` while no `MakeEnum` for `Pick` exists anywhere.
     let main = osk_fn([(.Local, 7)], 0, [KNOWN_PICK, 0, 4], 0, [osk_block(0, [
         osk_op(.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 0 } }),
@@ -431,10 +434,11 @@ test "prune_dead_branches never turns empty made on a live switch or tag branch 
     let units: Vec<LinkUnit> = [
         KnownFixture.lu(1, KnownFixture.show(), [2])?, KnownFixture.lu(2, KnownFixture.deep(), [])?,
         KnownFixture.lu_ext(3, main, [1], [.Buf { elem: KNOWN_PICK }])?,
+        KnownFixture.ctrl(99)?,
     ]
     assert prune_dead_branches(
         mut units, roots.view_of(), consts.view_of(), KnownFixture.noms(),
-    ).is_empty()
+    ) == [3]
 
     // Same for `tag == 1` feeding a `Branch`.
     let eq_show = osk_fn([(.ParamBorrow, KNOWN_PICK)], 1, [KNOWN_PICK, 4, 4, 2, 0, 0], 0, [
@@ -450,10 +454,11 @@ test "prune_dead_branches never turns empty made on a live switch or tag branch 
     let u2: Vec<LinkUnit> = [
         KnownFixture.lu(1, eq_show, [2])?, KnownFixture.lu(2, KnownFixture.deep(), [])?,
         KnownFixture.lu_ext(3, main, [1], [.Buf { elem: KNOWN_PICK }])?,
+        KnownFixture.ctrl(99)?,
     ]
     assert prune_dead_branches(
         mut u2, roots.view_of(), consts.view_of(), KnownFixture.noms(),
-    ).is_empty()
+    ) == [3]
 }
 
 test "prune_dead_branches opens RtCellAddr, MakeFn, MakeStackFn, CCall callbacks, and escaping fn" {
@@ -1171,10 +1176,7 @@ test "known_cut distinguishes Both, BlocksOnly, ArmsOnly, and RetryBlocks" {
         osk_block(2, [osk_unit(1)], osk_ret(1)),
     ])
     let base_lu = KnownFixture.lu(600, f, [])?
-    let consts: Vec<KnownConst> = []
-    let w = KnownProgram {
-        noms: [], units: [], consts: consts.view_of(), const_defs: [], blk_unit: [],
-    }
+    let noms: Vec<KnownNominal> = []
     let x = KnownFacts {
         made: [], made_count: [], first_made: [], fields: [], open: [], escaped: [],
         regs: [[.Bits { v: 1 }, .Any]], slots: [[]], rets: [.Any],
@@ -1187,20 +1189,20 @@ test "known_cut distinguishes Both, BlocksOnly, ArmsOnly, and RetryBlocks" {
 
     // Both: bb2 emptied and bb0 branch trimmed to Jump(1).
     let d_both = osk_decode(base_lu) ?? fail std.Malformed { at: 0 }
-    assert known_cut(w, x, 0, mut d_both, true, mut sc) is .Both
+    assert known_cut(noms, x, 0, mut d_both, true, mut sc) is .Both
     assert d_both.function.blocks[0].term is .Jump { target } && target == 1
     assert d_both.function.blocks[2].term is .Trap { .. }
 
     // BlocksOnly: arms = false leaves bb0's branch intact and empties bb2.
     let d_blk = osk_decode(base_lu) ?? fail std.Malformed { at: 1 }
-    assert known_cut(w, x, 0, mut d_blk, false, mut sc) is .BlocksOnly
+    assert known_cut(noms, x, 0, mut d_blk, false, mut sc) is .BlocksOnly
     assert d_blk.function.blocks[0].term is .Branch { .. }
     assert d_blk.function.blocks[2].term is .Trap { .. }
 
     // RetryBlocks: mismatched frame edge count aborts arm trimming and requests arms = false.
     let d_retry = osk_decode(base_lu) ?? fail std.Malformed { at: 2 }
     d_retry.frames.blocks[0].edges = []
-    assert known_cut(w, x, 0, mut d_retry, true, mut sc) is .RetryBlocks
+    assert known_cut(noms, x, 0, mut d_retry, true, mut sc) is .RetryBlocks
 
     // ArmsOnly: bb2 is already an empty Trap, so only bb0's branch is trimmed.
     let d_arm = osk_decode(base_lu) ?? fail std.Malformed { at: 3 }
@@ -1210,7 +1212,7 @@ test "known_cut distinguishes Both, BlocksOnly, ArmsOnly, and RetryBlocks" {
     ca.blocks[2].insts = []
     d_arm.function.counted = .Some(move ca)
     d_arm.frames.blocks[2].insts = []
-    assert known_cut(w, x, 0, mut d_arm, true, mut sc) is .ArmsOnly
+    assert known_cut(noms, x, 0, mut d_arm, true, mut sc) is .ArmsOnly
 }
 
 test "known_sub deduplicates head, reuses drained nodes, and enforces budget" {
@@ -1392,4 +1394,91 @@ test "prune_dead_branches wakes subscribed blocks on delayed open, field, return
     ]
     let rc: Vec<u64> = [2, 4]
     assert prune_dead_branches(mut uc, rc.view_of(), consts.view_of(), noms) == [4]
+}
+
+test "known_decode_in drops counted, rejects bad bodies, and skips unframed rewrites" {
+    let ok = KnownFixture.lu(1, KnownFixture.show(), [2])?
+    let dec = known_decode_in([ok.clone()], 0, 1) ?? fail std.Malformed { at: 0 }
+    assert dec.len() == 1 && dec[0].counted is .None
+
+    // Empty body, mismatched refs, trailing byte, missing counted, and zero blocks fail closed.
+    let empty_body = ok.clone(); empty_body.unit.body = []
+    assert known_decode_in([empty_body], 0, 1) is .None
+    let bad_refs = ok.clone(); bad_refs.refs.push(.None)
+    assert known_decode_in([bad_refs], 0, 1) is .None
+    let trailing = ok.clone(); trailing.unit.body.push(0u8)
+    assert known_decode_in([trailing], 0, 1) is .None
+    let no_cnt_fn = KnownFixture.deep(); no_cnt_fn.counted = .None
+    let no_cnt = KnownFixture.lu(2, KnownFixture.deep(), [])?
+    no_cnt.unit.body = compiler.pack_function(no_cnt_fn, .None)
+    assert known_decode_in([no_cnt], 0, 1) is .None
+    let no_blk = KnownFixture.lu(2, KnownFixture.deep(), [])?
+    no_blk.unit.body = compiler.pack_function(osk_fn([], 0, [], 0, []), .None)
+    assert known_decode_in([no_blk], 0, 1) is .None
+
+    // A solved unit packed without BirFrames stays untouched while a framed sibling is pruned.
+    let unframed_show = KnownFixture.lu(1, KnownFixture.show(), [2])?
+    let d_show = osk_decode(unframed_show) ?? fail std.Malformed { at: 1 }
+    unframed_show.unit.body = compiler.pack_function(d_show.function, .None)
+    let raw_show = unframed_show.unit.body.clone()
+    let us: Vec<LinkUnit> = [
+        unframed_show,
+        KnownFixture.lu(2, KnownFixture.deep(), [])?,
+        KnownFixture.lu(3, KnownFixture.main(false), [1])?,
+        KnownFixture.ctrl(99)?,
+    ]
+    let roots: Vec<u64> = [2, 3]
+    let consts: Vec<KnownConst> = []
+    assert prune_dead_branches(mut us, roots.view_of(), consts.view_of(), KnownFixture.noms()) == [3]
+    assert us[0].unit.body == raw_show
+}
+
+test "prune_dead_branches releases decoded units across multiple SINK_CHUNK tiles" {
+    let consts: Vec<KnownConst> = []
+    let noms = KnownFixture.noms()
+    let total = SINK_CHUNK + 1u64
+
+    // Direct check: known_release_units empties and drops the buffer on empty, single-tile,
+    // and multi-tile (> SINK_CHUNK) inputs with populated heap fields.
+    for count in [0u64, 1u64, total] {
+        let rows: Vec<KnownUnit> = Vec.with_capacity(count)
+        for i in 0..count {
+            let f = KnownFixture.deep()
+            f.export_name = .Some("known_release_heap_export_${i}")
+            rows.push(KnownUnit {
+                f: move f, types: [.Bool], noms: [0u32], fns: [0u32], consts: [0u32],
+                blk_off: 0, reg_off: 0, slot_off: 0,
+            })
+        }
+        assert rows.len() == count
+        if count > 0u64 { assert !rows[0].f.blocks.is_empty() && rows.cap() >= count }
+        known_release_units(mut rows)
+        assert rows.is_empty() && rows.cap() == 0u64
+    }
+
+    // Empty-cuts path: every unit stays unchanged while releasing > SINK_CHUNK decoded rows.
+    let flat: Vec<LinkUnit> = Vec.with_capacity(total)
+    for i in 0..total {
+        flat.push(KnownFixture.lu(1000u64 + i, KnownFixture.deep(), [])?)
+    }
+    let flat_roots: Vec<u64> = [0]
+    assert prune_dead_branches(mut flat, flat_roots.view_of(), consts.view_of(), noms) == []
+
+    // Non-empty-cuts path (> SINK_EDIT_CHUNK): closed-enum switch and control siblings still
+    // prune in parallel after release, while a live non-cut sibling stays untouched.
+    let us: Vec<LinkUnit> = Vec.with_capacity(total)
+    us.push(KnownFixture.lu(1, KnownFixture.show(), [2])?)
+    us.push(KnownFixture.lu(2, KnownFixture.deep(), [])?)
+    us.push(KnownFixture.lu(3, KnownFixture.main(false), [1])?)
+    us.push(KnownFixture.ctrl(99)?)
+    us.push(KnownFixture.ctrl(100)?)
+    for i in 5..total {
+        us.push(KnownFixture.lu(2000u64 + i, KnownFixture.deep(), [])?)
+    }
+    let raw_keep = us[5].unit.body.clone()
+    let roots: Vec<u64> = [2, 3, 4, 5]
+    assert prune_dead_branches(mut us, roots.view_of(), consts.view_of(), noms) == [0, 3, 4]
+    let d = osk_decode(us[0]) ?? fail std.Malformed { at: 0 }
+    assert d.function.blocks[0].term is .Jump { target: 2 }
+    assert us[5].unit.body == raw_keep
 }
