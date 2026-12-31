@@ -341,6 +341,9 @@ priv fn dev_lower_program_deps(mut uin: compiler.UnitInput, move sites: compiler
     let img = if on is .X86_64Linux {
         try { compiler.lower_dev_x64(move m, def, move syms, move sites, on)? }
             catch { gap => fail DevGap { reason: gap.text(on) } }
+    } else if on is .X86_64None {
+        try { compiler.lower_kernel_x64(move m, [def], move syms, .Some(move sites), .X86_64None, .BareNoRedZone)? }
+            catch { gap => fail DevGap { reason: gap.text(on) } }
     } else {
         try { compiler.lower_dev_arm64(m, def, syms, move sites)? }
             catch { gap => fail DevGap { reason: gap.text(on) } }

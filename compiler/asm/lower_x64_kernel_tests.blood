@@ -119,14 +119,14 @@ priv fn kf_has_sse(code: [u8]) -> bool {
 
 test "BareNoRedZone refuses floating kernel modules before emitting SSE" {
     let wire = kf_float_wire()
-    let result = try lower_kernel_x64(wire.module, [0u32], [], .BareNoRedZone)
+    let result = try lower_kernel_x64(wire.module, [0u32], [], .None, .X86_64None, .BareNoRedZone)
     let .Err(gap) = result else { assert false; return }
     assert gap is .Op(.FloatBinary)
 }
 
 test "BareNoRedZone reserves the frame before spills and emits no SSE" {
     let wire = kf_entry_wire()
-    let img = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .BareNoRedZone)?
+    let img = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .None, .X86_64None, .BareNoRedZone)?
     assert img.target is .X86_64
     let code: [u8] = img.text.view_of()
     // SysV64 no-red-zone prologue: push rbp; mov rbp, rsp; sub rsp, frame.
@@ -142,7 +142,7 @@ test "BareNoRedZone reserves the frame before spills and emits no SSE" {
 
 test "BareNoRedZone object round-trips through obj_elf64 as ET_REL with its relocation" {
     let wire = kf_entry_wire()
-    let img = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .BareNoRedZone)?
+    let img = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .None, .X86_64None, .BareNoRedZone)?
     let text_len = img.text.len()
     let obj = elf64_object(img)?
     let parsed = match binfmt.parse_elf64(obj) {
@@ -163,7 +163,28 @@ test "BareNoRedZone object round-trips through obj_elf64 as ET_REL with its relo
 
 test "Hosted mode stays byte-identical for GPR-only modules" {
     let wire = kf_entry_wire()
-    let hosted = lower_kernel_x64(wire.module.clone(), [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .Hosted)?
-    let bare = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .BareNoRedZone)?
+    let hosted = lower_kernel_x64(wire.module.clone(), [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .None, .X86_64Linux, .Hosted)?
+    let bare = lower_kernel_x64(wire.module, [0u32], [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }], .None, .X86_64None, .BareNoRedZone)?
     assert hosted.text.view_of().eq(bare.text.view_of())
+}
+
+test "x86_64-none lowers with no red zone and rejects vector types" {
+    let wire = kf_entry_wire()
+    wire.target = "x86_64-unknown-none"
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "kernel_entry" }, AsmSymbol { def: 99, symbol: "kernel_callee" }]
+    let img = lower_kernel_x64(wire.module, [0u32], syms, .None, .X86_64None, .BareNoRedZone)?
+    assert img.target is .X86_64
+    assert img.text.len() > 0u64
+    let bad = kf_float_wire()
+    let .Err(floating) = (try lower_kernel_x64(bad.module, [0u32], [], .None, .X86_64None, .BareNoRedZone)) else { assert false; return }
+    assert floating is .Op(.FloatBinary)
+    let linux_wire = kf_entry_wire()
+    let .Err(wrong_mode) = (try lower_kernel_x64(linux_wire.module, [0u32], [], .None, .X86_64Linux, .BareNoRedZone)) else { assert false; return }
+    assert wrong_mode is .Target(.BareRequiresNone)
+    let none_hosted = kf_entry_wire()
+    let .Err(wrong_hosted) = (try lower_kernel_x64(none_hosted.module, [0u32], [], .None, .X86_64None, .Hosted)) else { assert false; return }
+    assert wrong_hosted is .Target(.HostedRequiresLinux)
+    let arm = kf_entry_wire()
+    let .Err(wrong_arch) = (try lower_kernel_x64(arm.module, [0u32], [], .None, .Aarch64MacOs, .BareNoRedZone)) else { assert false; return }
+    assert wrong_arch is .Target(.LinuxX64Only)
 }

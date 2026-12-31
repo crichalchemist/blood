@@ -123,6 +123,7 @@ struct NativeBody {
     defs: view Vec<u32>
     frame: view NativeFrame
     dev: bool
+    bare: bool = false
 }
 
 priv fn same_store_cell(b: NativeBody, place: BirPlace, src: u32) -> bool {
@@ -463,8 +464,8 @@ priv fn native_image_mode(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on
         c.bind(entries[row])
         let at = if c.x86() { c.x.bytes.len() } else { c.a.bytes.len() }
         if program is .Some(sites) {
-            c.body(NativeBody { m, f, sites, syms, entries, defs, frame, dev: true }, sig)?
-        } else { c.body(NativeBody { m, f, sites: empty, syms, entries, defs, frame, dev: false }, sig)? }
+            c.body(NativeBody { m, f, sites, syms, entries, defs, frame, dev: true, bare: c.bare() }, sig)?
+        } else { c.body(NativeBody { m, f, sites: empty, syms, entries, defs, frame, dev: false, bare: c.bare() }, sig)? }
         let supplied = if defs.len() <= 1 && c.sym_index is .None {
             asm_symbol_lookup(syms, d)
         } else {

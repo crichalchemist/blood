@@ -566,6 +566,8 @@ test "native gap: one typed renderer formats numeric, reason, dynamic, and targe
     assert NativeGap.text(NativeGap.Local(3u32), .Aarch64MacOs) == "arm64: operand 3 out of range"
     assert NativeGap.text(NativeGap.Extent(40016u64), .Aarch64Linux) == "arm64: frame needs 40016 bytes"
     assert NativeGap.text(NativeGap.Target(.LinuxX64Only), .Aarch64MacOs) == "arm64: this lowerer emits Linux x86-64 SysV only"
+    assert NativeGap.text(NativeGap.Target(.BareRequiresNone), .X86_64Linux) == "x64: bare no-red-zone lowering requires x86_64-unknown-none"
+    assert NativeGap.text(NativeGap.Target(.HostedRequiresLinux), .X86_64None) == "x64: hosted lowering requires x86_64-unknown-linux-gnu"
     assert NativeGap.text(NativeGap.Inst(.Elf64WriteRefused), .X86_64Linux) == "x64: the ELF64 writer refused the image"
     assert NativeGap.text(NativeGap.Call(.Align16CRecordArg), .Aarch64MacOs) == "arm64: align >= 16 C record argument"
     assert NativeGap.text(NativeGap.Call(.MarshalledCArg("cb")), .X86_64Linux) == "x64: marshalled C argument cb"

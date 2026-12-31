@@ -4,7 +4,7 @@ namespace compiler
 
 fn NativeCode.call_c(mut c: NativeCode, b: NativeBody, name: str) {
     if c.x86() {
-        if b.dev { c.call_sym("$X64_C_IMPORT$name") } else { call_sym(mut c.x, name.clone()) }
+        if b.dev && !b.bare { c.call_sym("$X64_C_IMPORT$name") } else { call_sym(mut c.x, name.clone()) }
     } else { c.call_sym(name.clone()) }
 }
 
@@ -317,7 +317,10 @@ fn NativeCode.ccall(mut c: NativeCode, b: NativeBody, dst: u32, errno: Option<u3
     if sig.callbacks.len() != 0 || sig.ctx_params.len() != 0 || (sig.target_mask & (1u8 << target_profile(c.on).os_tag())) == 0 { fail NativeGap.Call(.UnavailableCTargetOrCallback) }
     if errno is .Some && (!c_ret_supports_errno(sig.ret) || sig.kind is .Address) { fail NativeGap.Call(.NonIntegerCErrno) }
     if sig.kind is .Address {
-        if c.x86() { x64_mov_got(mut c.x, .Rax, if b.dev { "$X64_C_IMPORT${sig.symbol}" } else { sig.symbol.clone() }) }
+        if c.x86() {
+            if b.bare { lea_sym(mut c.x, .Rax, sig.symbol.clone()) }
+            else { x64_mov_got(mut c.x, .Rax, if b.dev { "$X64_C_IMPORT${sig.symbol}" } else { sig.symbol.clone() }) }
+        }
         else if !b.dev {
             let name = if c.on is .Aarch64MacOs { "_${sig.symbol}" } else { sig.symbol.clone() }
             adrp_sym(mut c.a, .X9, name.clone())

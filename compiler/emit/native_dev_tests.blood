@@ -350,6 +350,23 @@ priv fn dev_unit_image(mut uin: compiler.UnitInput) -> compiler.ObjImage fails {
     }
 }
 
+test "x86_64-none direct lowering keeps the solved program for a counted unit" {
+    let flag = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let u = nd_ext_unit()?
+    u.target = "x86_64-unknown-none"
+    u.function.counted = .Some(compiler.FnOwnership {
+        regs: [flag, flag]
+        slots: [flag]
+        blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [compiler.SlotState.Init], insts: [nd_empty_io(), nd_empty_io()] }]
+    })
+    let img = dev_unit_image(mut u)?
+    assert img.target is compiler.ObjTarget.X86_64
+    assert img.text.len() > 0u64
+    assert img.symbols.len() == 1u64 && img.symbols[0].name == "nd_ext_self"
+    assert nd_has_reloc(img, "nd_ext_callee")
+    assert !nd_has_reloc(img, "${compiler.X64_C_IMPORT}nd_ext_callee")
+}
+
 test "arm64: checked routes distinguish direct work and unresolved bindings" {
     assert dev_route(.QuoteDef { dst: 0, ref_id: 1 }) is .Direct
     assert dev_route(.StrFromChar { dst: 1, src: 0 }) is .Direct

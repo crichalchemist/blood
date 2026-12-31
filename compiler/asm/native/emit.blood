@@ -151,7 +151,10 @@ priv fn native_ensure_consts(mut c: NativeCode, m: BirModule) -> bool {
     true
 }
 
-fn NativeCode.x86(c: NativeCode) -> bool { c.on is .X86_64Linux }
+fn NativeCode.x86(c: NativeCode) -> bool { c.on is .X86_64Linux || c.on is .X86_64None }
+fn NativeCode.bare(c: NativeCode) -> bool {
+    c.x86() && c.on is .X86_64None && c.kernel_frame is .BareNoRedZone
+}
 fn NativeCode.result(c: NativeCode) -> G { if c.x86() { .Acc } else { .A0 } }
 fn NativeCode.label(mut c: NativeCode) -> Label { if c.x86() { x64_label(mut c.x) } else { a64_label(mut c.a) } }
 fn NativeCode.bind(mut c: NativeCode, l: Label) {
@@ -199,8 +202,9 @@ fn NativeCode.take_if(mut c: NativeCode, cond: When, d: G, s: G) {
     else { csel(mut c.a, d.arm(), s.arm(), d.arm(), cond.arm()) }
 }
 fn NativeCode.call_sym(mut c: NativeCode, move name: str) {
-    if c.x86() { x64_call_got(mut c.x, move name) }
-    else { bl_sym(mut c.a, if c.on is .Aarch64MacOs { "_$name" } else { name }) }
+    if c.x86() {
+        if c.bare() { call_sym(mut c.x, move name) } else { x64_call_got(mut c.x, move name) }
+    } else { bl_sym(mut c.a, if c.on is .Aarch64MacOs { "_$name" } else { name }) }
 }
 fn NativeCode.pool(mut c: NativeCode, d: G, at: u64) {
     let name = "x64data${c.pool_entries.len()}"
@@ -243,7 +247,7 @@ fn NativeCode.traps(mut c: NativeCode, sites: NativeProgram) {
         c.site_idx = edge.site_idx
         c.site(sites, .A0)
         let name = edge.trap.symbol()
-        if c.x86() { x64_call_got(mut c.x, "__blood_trap_$name"); ud2(mut c.x) }
+        if c.x86() { c.call_sym("__blood_trap_$name"); ud2(mut c.x) }
         else { c.call_sym("blood_dev_trap_$name"); brk(mut c.a, 1) }
     }
 }

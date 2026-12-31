@@ -112,9 +112,9 @@ pub fn lower_dev_x64(move m: BirModule, def: u32, move syms: Vec<AsmSymbol>, mov
 }
 
 /// Lower definitions to an x86-64 SysV64 object under `mode`; kernel mode is GPR-only.
-priv fn lower_kernel_x64(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, mode: KernelFrameMode) -> ObjImage fails { NativeGap } {
+pub fn lower_kernel_x64(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget, mode: KernelFrameMode) -> ObjImage fails { NativeGap } {
     if mode is .BareNoRedZone { x64_require_gpr_only(m)? }
-    x64_lower_mode(move m, defs, move syms, .None, .X86_64Linux, mode)?
+    x64_lower_mode(move m, defs, move syms, program, on, mode)?
 }
 
 /// Refuse floating and SIMD types for GPR-only kernel lowering before any code is emitted.
@@ -135,7 +135,13 @@ priv fn x64_lower(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, 
 }
 
 priv fn x64_lower_mode(move m: BirModule, defs: Vec<u32>, move syms: Vec<AsmSymbol>, move program: Option<NativeProgram>, on: LlvmTarget, mode: KernelFrameMode) -> ObjImage fails { NativeGap } {
-    if !(on is .X86_64Linux) { fail NativeGap.Target(.LinuxX64Only) }
+    if on is .X86_64Linux {
+        if mode is .BareNoRedZone { fail NativeGap.Target(.BareRequiresNone) }
+    } else if on is .X86_64None {
+        if mode is .Hosted { fail NativeGap.Target(.HostedRequiresLinux) }
+    } else {
+        fail NativeGap.Target(.LinuxX64Only)
+    }
     native_image_mode(m, defs, syms, on, program, mode)?
 }
 
