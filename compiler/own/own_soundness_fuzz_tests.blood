@@ -1,0 +1,1089 @@
+/// Tier 1 in-process differential ownership soundness fuzzer covering five stress zones:
+/// `Callbacks`, `OpenSlots`, `ReallocViews`, `ArenaGraphs`, and `TrapDefer`.
+///
+/// Each synthesized program is compiled through `compile_probe_closed(src, ".t")`; parse, resolve,
+/// signature, and type rejections are skipped and tallied per `(zone, stage)`. When the closed
+/// graph is accepted, the oracle verifies that:
+///   1. `check_body` run twice produces the same verdict and `FactsSig` (`UNSTABLE` otherwise),
+///   2. `gate_run_body` (`plan_cfg` + `emit_bir` + `verify_fn` + `verify_bir_own`) accepts it
+///      (`OwnInvalid` -> `VERIFIER_ESCAPE`, `InvalidBir` -> `VERIFIER_ESCAPE:invalid_bir`,
+///      `WriteGap` -> `WRITE_GAP`), and
+///   3. `compile_probe_expanded(src, ".t")` does not reject it (`EXPAND_DIVERGENCE`, excluding
+///      `unsupported:`).
+///
+/// Env controls:
+///   - `BLOOD_OWN_SOUND_SEEDS` (default 40): number of property trials.
+///   - `BLOOD_OWN_SOUND_BASE` (default 0): `verify.property` base seed.
+///   - `BLOOD_OWN_SOUND_STRICT=1`: fail on `WRITE_GAP` and `unsupported:` verdicts too.
+///   - `BLOOD_OWN_SOUND_OUT`: append the report (and any hit details) to this file path.
+namespace blood.own;
+
+priv const OSF_ZONE_COUNT: u64 = 5
+
+priv const OSF_SHOW_MAX: u64 = 8
+
+/// Shared declarations appended after `OWN_STD` (provided by `compile_probe_closed` and
+/// `compile_probe_expanded`) so all five zones can exercise `Asserts`, `Map`, `ScopeFrame`,
+/// arena slices, linear handles, and generic `GNode`/`GTree` helpers.
+priv const OSF_PREAMBLE: str = """
+namespace std.test;
+pub service Asserts { fn check(site: u64, ok: bool); }
+namespace std;
+trait Copy {}
+trait Clone {}
+trait Discard {}
+trait Storable {}
+struct Map<K, V> { keys: buf<K>, values: buf<V> }
+fn std.Map.new<K, V>() -> std.Map<K, V> { std.Map<K, V> { keys: std.buf_new<K>(), values: std.buf_new<V>() } }
+fn std.Map.insert<K, V>(mut m: std.Map<K, V>, move k: K, move v: V) {
+    std.buf_push<K>(mut m.keys, move k)
+    std.buf_push<V>(mut m.values, move v)
+}
+fn std.Vec.clear<T>(mut v: std.Vec<T>) { v.items = std.buf_new<T>() }
+fn std.buf.slice<T>(b: buf<T>, lo: u64, hi: u64) -> [T] = @intrinsic("buf_slice");
+fn std.buf.slice_mut<T>(mut b: buf<T>, lo: u64, hi: u64) -> [T] = @intrinsic("buf_slice_mut");
+fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic("region_slice_new");
+namespace std.tasks;
+@derive(Copy) struct CancelToken { priv a: u64, priv b: u64 }
+struct ScopeFrame { x: u64 }
+linear struct Task<T, E> { x: u64 }
+service Tasks {
+    fn scope_enter(p: CancelToken, mc: u64) -> ScopeFrame
+    fn scope_exit(f: ScopeFrame)
+    fn fork(f: ScopeFrame, job: || -> ()) -> Task<(), u64> from {}
+    fn join_raw(move t: Task<(), u64>)
+}
+fn fork(f: ScopeFrame, job: || -> ()) -> Task<(), u64> { job(); Task<(), u64> { x: 0u64 } }
+fn cancel(move t: Task<(), u64>) { let Task { x: _ } = t }
+fn scope_exit(f: ScopeFrame) {}
+namespace p;
+struct Bad { code: u64 }
+linear struct Token { id: u64 }
+linear struct Conn { name: str, id: u64 }
+struct Mix { name: str, tok: Token }
+struct Row { s: str, n: u64 }
+struct Lease { id: u64 }
+struct Doc { src: [u8] }
+struct Node { tag: u64, kids: std.Vec<u64>, next: u64 }
+struct GNode<T> { doc: view T }
+struct GTree<T> { x: T, kids: std.Vec<GTree<T>> }
+fn mk_str() -> str { std.text.concat("hello_", "world!") }
+fn mk_long() -> str { std.text.concat("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbb") }
+fn bump_str(mut s: str) { s = std.text.concat(s, "!") }
+fn drop_tok(move t: Token) { let Token { id: _ } = move t }
+fn drop_conn(move c: Conn) -> u64 { let Conn { name, id } = move c; let _ = name; id }
+fn chk(n: u64) -> u64 fails { Bad } { if n == 0u64 { fail Bad { code: n } }; n }
+fn mk_doc(s: str) -> Doc fails { Bad } { if s.len == 0u64 { fail Bad { code: 1u64 } }; Doc { src: s } }
+fn use_vstr(v: view str) -> u64 { v.len }
+fn use_slice(s: [u64]) -> u64 { s.len }
+fn f2(mut a: [u64], mut b: [u64]) { a[0u64] = 1u64; b[0u64] = 2u64 }
+fn mk_arena_slice(n: u64) -> [u64] needs { std.mem.Arena } { std.slice.new<u64>(n, 7u64) }
+fn mk_arena_rows(n: u64) -> [Row] needs { std.mem.Arena } { std.slice.new<Row>(n, Row { s: "ab", n: 1u64 }) }
+"""
+
+// ---- zones & RNG -------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum OsfZone {
+    Callbacks
+    OpenSlots
+    ReallocViews
+    ArenaGraphs
+    TrapDefer
+}
+
+priv fn osf_zone_index(z: OsfZone) -> u64 {
+    match z {
+        .Callbacks => 0
+        .OpenSlots => 1
+        .ReallocViews => 2
+        .ArenaGraphs => 3
+        .TrapDefer => 4
+    }
+}
+
+priv fn osf_zone_name(z: OsfZone) -> str {
+    match z {
+        .Callbacks => "Callbacks"
+        .OpenSlots => "OpenSlots"
+        .ReallocViews => "ReallocViews"
+        .ArenaGraphs => "ArenaGraphs"
+        .TrapDefer => "TrapDefer"
+    }
+}
+
+priv fn osf_zone_of(seed: u64) -> OsfZone {
+    match seed % OSF_ZONE_COUNT {
+        0 => .Callbacks
+        1 => .OpenSlots
+        2 => .ReallocViews
+        3 => .ArenaGraphs
+        _ => .TrapDefer
+    }
+}
+
+priv struct OsfRng { priv tape: std.Tape }
+
+priv fn osf_rng(seed: u64) -> OsfRng {
+    OsfRng { tape: std.tape.fresh(seed) }
+}
+
+priv fn osf_next(mut r: OsfRng) -> u64 { r.tape.draw<u64>() }
+
+priv fn osf_pick(mut r: OsfRng, n: u64) -> u64 { r.tape.pick(n) }
+
+priv fn osf_bool(mut r: OsfRng) -> bool { (osf_next(mut r) & 1u64) == 1u64 }
+
+priv fn osf_one(mut r: OsfRng, opts: [str]) -> str {
+    let i = osf_pick(mut r, opts.len())
+    opts[i].clone()
+}
+
+// ---- zone generators ---------------------------------------------------------------------
+
+/// Zone 1: nested `view`/`mut`/`move`/`ScopeFrame` closure wrappers, `TyNode.Closure` vs `fn`,
+/// and recursive callbacks.
+priv fn osf_gen_callbacks(mut r: OsfRng) -> str {
+    let shape = osf_pick(mut r, 4u64)
+    let use_from = osf_bool(mut r)
+    let mutate = osf_bool(mut r)
+    let ret_view = osf_bool(mut r)
+    let from_f = if use_from { " from { f }" } else { "" }
+    let binder = osf_one(mut r, ["", "mut ", "move "])
+    if shape == 0u64 {
+        let ret = if ret_view { "view str" } else { "u64" }
+        let clobber = if mutate { "    s = mk_str()\n" } else { "" }
+        let tail = if ret_view { "u" } else { "use_vstr(u)" }
+        let mut_s = if mutate { "mut " } else { "" }
+        return """
+fn pick<T>(c: bool, f: () -> T${from_f}, move other: T) -> T { if c { f() } else { other } }
+fn wrap<T>(c: bool, f: () -> T${from_f}, move other: T) -> T { pick<T>(c, { => f() }, move other) }
+fn t(${mut_s}s: str, move alt: view str, c: bool) -> ${ret} {
+    let v: view str = s
+    let u = wrap<view str>(c, { => v }, move alt)
+${clobber}    ${tail}
+}
+"""
+    }
+    if shape == 1u64 {
+        let exit_first = osf_bool(mut r)
+        let after = if exit_first {
+            "    std.tasks.scope_exit(sf)\n    xs.clear()\n"
+        } else {
+            "    xs.clear()\n    std.tasks.scope_exit(sf)\n"
+        }
+        let use_service = osf_bool(mut r)
+        let call_fork = if use_service {
+            "let task = std.tasks.fork(slot, || { let _ = xs.len(); () })\n        std.tasks.cancel(move task)"
+        } else {
+            "let task = std.tasks.fork(slot, || { let _ = x + 1u64; () })\n        std.tasks.cancel(move task)"
+        }
+        let mutate_x = if mutate { "    x = 2u64\n" } else { "" }
+        return """
+fn run_sf(mut sf: std.tasks.ScopeFrame, f: |mut std.tasks.ScopeFrame| -> ()) { f(mut sf) }
+fn t() -> u64 {
+    let x: u64 = 1u64
+    let xs: std.Vec<u64> = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut xs, 1u64)
+    let sf = std.tasks.ScopeFrame { x: 0u64 }
+    run_sf(mut sf, |mut slot| {
+        ${call_fork}
+    })
+${mutate_x}${after}    x
+}
+"""
+    }
+    if shape == 2u64 {
+        let use_fn_ptr = osf_bool(mut r)
+        let ty = if use_fn_ptr { "fn(${binder}str) -> u64" } else { "|${binder}str| -> u64" }
+        let arg = if binder == "mut " {
+            "mut s"
+        } else if binder == "move " {
+            "move s"
+        } else {
+            "s"
+        }
+        let body = if binder == "mut " {
+            "bump_str(mut x); x.len"
+        } else if binder == "move " {
+            "let _ = x; 1u64"
+        } else {
+            "x.len"
+        }
+        let tail = if binder == "move " { "n" } else if mutate { "bump_str(mut s)\n    n + s.len" } else { "n + s.len" }
+        let pass = if use_fn_ptr { "hlp" } else { "|${binder}x: str| -> u64 { ${body} }" }
+        let extra = if use_fn_ptr { "fn hlp(${binder}x: str) -> u64 { ${body} }\n" } else { "" }
+        let param_b = if binder == "mut " || mutate { "mut " } else if binder == "move " { "move " } else { "" }
+        return """
+${extra}fn call_cb(${param_b}s: str, cb: ${ty}) -> u64 { cb(${arg}) }
+fn t(${param_b}s: str) -> u64 {
+    let n = call_cb(${arg}, ${pass})
+    ${tail}
+}
+"""
+    }
+    let clobber = if mutate { "    s = mk_long()\n" } else { "" }
+    let ret = if ret_view { "view str" } else { "u64" }
+    let tail = if ret_view { "u" } else { "use_vstr(u)" }
+    let mut_s = if mutate { "mut " } else { "" }
+    """
+fn rec<T>(n: u64, f: () -> T${from_f}, move alt: T) -> T {
+    if n == 0u64 { f() } else { rec<T>(n - 1u64, f, move alt) }
+}
+fn t(${mut_s}s: str, move alt: view str, n: u64) -> ${ret} {
+    let v: view str = s
+    let u = rec<view str>(n, { => v }, move alt)
+${clobber}    ${tail}
+}
+"""
+}
+
+/// Zone 2: `GNode<T>` with `view`, `Vec.push` / `Map.insert` / slice stores,
+/// `GNode<ScopeFrame>`, and fallible `?` temporaries in loops.
+priv fn osf_gen_open_slots(mut r: OsfRng) -> str {
+    let shape = osf_pick(mut r, 4u64)
+    let store = osf_pick(mut r, 3u64)
+    let in_while = osf_bool(mut r)
+    let mutate = osf_bool(mut r)
+    if shape == 0u64 {
+        let store_stmt = if store == 0u64 {
+            "        std.Vec.push<GNode<Doc>>(mut all, GNode<Doc> { doc: d })\n"
+        } else if store == 1u64 {
+            "        std.Map.insert<u64, GNode<Doc>>(mut m, i, GNode<Doc> { doc: d })\n"
+        } else {
+            "        sl[0u64] = GNode<Doc> { doc: d }\n"
+        }
+        let decl = if store == 0u64 {
+            "    let all = std.Vec.new<GNode<Doc>>()\n"
+        } else if store == 1u64 {
+            "    let m = std.Map.new<u64, GNode<Doc>>()\n"
+        } else {
+            ""
+        }
+        let param = if store == 2u64 { "mut sl: [GNode<Doc>], " } else { "" }
+        let tail = if store == 0u64 {
+            "std.Vec.len<GNode<Doc>>(all)"
+        } else if store == 1u64 {
+            "std.buf_len<u64>(m.keys)"
+        } else {
+            "sl.len"
+        }
+        let loop_hdr = if in_while {
+            "    let i: u64 = 0u64\n    while i < 2u64 {\n"
+        } else {
+            "    for i: u64 in 0u64..2u64 {\n"
+        }
+        let loop_inc = if in_while { "        i = i + 1u64\n" } else { "" }
+        return """
+fn t(${param}s: str) -> u64 fails { Bad } {
+${decl}${loop_hdr}        let d = mk_doc(s)?
+${store_stmt}${loop_inc}    }
+    ${tail}
+}
+"""
+    }
+    if shape == 1u64 {
+        let exit_first = osf_bool(mut r)
+        let deep = osf_bool(mut r)
+        let path = if deep { "root.kids.items[0u64].kids.items[0u64].x" } else { "root.kids.items[0u64].x" }
+        let build = if deep {
+            "    let mid = GTree<std.tasks.ScopeFrame> { x: std.tasks.ScopeFrame { x: 1u64 }, kids: std.Vec.new<GTree<std.tasks.ScopeFrame>>() }\n    std.Vec.push<GTree<std.tasks.ScopeFrame>>(mut mid.kids, move leaf)\n    let root = GTree<std.tasks.ScopeFrame> { x: std.tasks.ScopeFrame { x: 0u64 }, kids: std.Vec.new<GTree<std.tasks.ScopeFrame>>() }\n    std.Vec.push<GTree<std.tasks.ScopeFrame>>(mut root.kids, move mid)\n"
+        } else {
+            "    let root = GTree<std.tasks.ScopeFrame> { x: std.tasks.ScopeFrame { x: 0u64 }, kids: std.Vec.new<GTree<std.tasks.ScopeFrame>>() }\n    std.Vec.push<GTree<std.tasks.ScopeFrame>>(mut root.kids, move leaf)\n"
+        }
+        let after = if exit_first {
+            "    std.tasks.Tasks.scope_exit(${path})\n    xs.clear()\n"
+        } else {
+            "    xs.clear()\n    std.tasks.Tasks.scope_exit(${path})\n"
+        }
+        return """
+fn walk<T>(mut n: GTree<T>, f: |mut T| -> ()) {
+    if n.kids.len() > 0u64 {
+        f(mut n.kids.items[0u64].x)
+        walk<T>(mut n.kids.items[0u64], f)
+    }
+}
+fn t() -> u64 needs { std.tasks.Tasks } {
+    let xs = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut xs, 1u64)
+    let leaf = GTree<std.tasks.ScopeFrame> { x: std.tasks.ScopeFrame { x: 2u64 }, kids: std.Vec.new<GTree<std.tasks.ScopeFrame>>() }
+${build}    walk<std.tasks.ScopeFrame>(mut root, |mut slot| {
+        let task = std.tasks.fork(slot, || { let _ = xs.len(); () })
+        std.tasks.cancel(move task)
+    })
+${after}    xs.len()
+}
+"""
+    }
+    if shape == 2u64 {
+        let push_mode = osf_pick(mut r, 3u64)
+        let helper = if push_mode == 0u64 {
+            "fn store_g<T>(n: GNode<T>) -> u64 {\n    let all = std.Vec.new<GNode<T>>()\n    std.Vec.push<GNode<T>>(mut all, GNode<T> { doc: n.doc })\n    std.Vec.len<GNode<T>>(all)\n}\n"
+        } else if push_mode == 1u64 {
+            "fn store_g<T>(n: GNode<T>) -> u64 {\n    let m = std.Map.new<u64, GNode<T>>()\n    std.Map.insert<u64, GNode<T>>(mut m, 0u64, GNode<T> { doc: n.doc })\n    std.buf_len<u64>(m.keys)\n}\n"
+        } else {
+            "fn store_g<T>(mut sl: [GNode<T>], n: GNode<T>) -> u64 {\n    sl[0u64] = GNode<T> { doc: n.doc }\n    sl.len\n}\n"
+        }
+        let target_ty = osf_one(mut r, ["Doc", "Lease", "std.tasks.ScopeFrame"])
+        let call = if push_mode == 2u64 {
+            "store_g<${target_ty}>(mut sl, n)"
+        } else {
+            "store_g<${target_ty}>(n)"
+        }
+        let params = if push_mode == 2u64 {
+            "mut sl: [GNode<${target_ty}>], n: GNode<${target_ty}>"
+        } else {
+            "n: GNode<${target_ty}>"
+        }
+        return "${helper}fn t(${params}) -> u64 { ${call} }\n"
+    }
+    let clobber = if mutate { "        let _ = mk_doc(\"\")?\n" } else { "" }
+    let ret = if osf_bool(mut r) { "u64" } else { "std.Vec<GNode<Doc>>" }
+    let tail = if ret == "u64" { "std.Vec.len<GNode<Doc>>(out)" } else { "out" }
+    let loop_hdr = if in_while {
+        "    let i: u64 = 0u64\n    while i < 3u64 {\n"
+    } else {
+        "    for i: u64 in 0u64..3u64 {\n"
+    }
+    let loop_inc = if in_while { "        i = i + 1u64\n" } else { "" }
+    """
+fn t(s: str) -> ${ret} fails { Bad } {
+    let out = std.Vec.new<GNode<Doc>>()
+    let d = mk_doc(s)?
+${loop_hdr}${clobber}        let g = GNode<Doc> { doc: d }
+        std.Vec.push<GNode<Doc>>(mut out, g)
+${loop_inc}    }
+    ${tail}
+}
+"""
+}
+
+/// Zone 3: borrow `view`, push/set/overwrite, read view.
+priv fn osf_gen_realloc_views(mut r: OsfRng) -> str {
+    let shape = osf_pick(mut r, 4u64)
+    let ret_view = osf_bool(mut r)
+    let conditional = osf_bool(mut r)
+    let view_after = osf_bool(mut r)
+    if shape == 0u64 {
+        let act = osf_one(mut r, ["s = mk_str()", "s = std.text.concat(s, \"!\")", "bump_str(mut s)"])
+        let act_stmt = if conditional { "    if c { ${act} }\n" } else { "    ${act}\n" }
+        if !view_after {
+            return """
+fn t(c: bool) -> u64 {
+    let s = mk_long()
+    let v: view str = s[0..4]
+    let n: u64 = v.len
+${act_stmt}    n + s.len
+}
+"""
+        }
+        let ret = if ret_view { "view str" } else { "u64" }
+        let tail = if ret_view { "v" } else { "v.len + s.len" }
+        return """
+fn t(c: bool) -> ${ret} {
+    let s = mk_long()
+    let v: view str = s[0..4]
+${act_stmt}    ${tail}
+}
+"""
+    }
+    if shape == 1u64 {
+        let act = osf_one(mut r, [
+            "std.Vec.push<str>(mut xs, mk_str())",
+            "std.buf_set<str>(mut xs.items, 0u64, mk_str())",
+            "xs.clear()",
+            "xs = std.Vec.new<str>()",
+        ])
+        let act_stmt = if conditional { "    if c { ${act} }\n" } else { "    ${act}\n" }
+        if !view_after {
+            return """
+fn t(mut xs: std.Vec<str>, c: bool) -> u64 {
+    std.Vec.push<str>(mut xs, mk_long())
+    let v: view str = xs.items[0u64]
+    let n: u64 = v.len
+${act_stmt}    n + std.Vec.len<str>(xs)
+}
+"""
+        }
+        let ret = if ret_view { "view str" } else { "u64" }
+        let tail = if ret_view { "v" } else { "v.len + std.Vec.len<str>(xs)" }
+        return """
+fn t(mut xs: std.Vec<str>, c: bool) -> ${ret} {
+    std.Vec.push<str>(mut xs, mk_long())
+    let v: view str = xs.items[0u64]
+${act_stmt}    ${tail}
+}
+"""
+    }
+    if shape == 2u64 {
+        let use_mut_slice = osf_bool(mut r)
+        let slice_call = if use_mut_slice {
+            "std.buf.slice_mut<u64>(mut b, 0u64, 1u64)"
+        } else {
+            "std.buf.slice<u64>(b, 0u64, 1u64)"
+        }
+        let act = osf_one(mut r, [
+            "std.buf_push<u64>(mut b, 2u64)",
+            "std.buf_set<u64>(mut b, 0u64, 9u64)",
+            "b = std.buf_new<u64>()",
+        ])
+        let act_stmt = if conditional { "    if c { ${act} }\n" } else { "    ${act}\n" }
+        if !view_after {
+            return """
+fn t(c: bool) -> u64 {
+    let b = std.buf_new<u64>()
+    std.buf_push<u64>(mut b, 1u64)
+    let sl: [u64] = ${slice_call}
+    let n: u64 = use_slice(sl)
+${act_stmt}    n + std.buf_len<u64>(b)
+}
+"""
+        }
+        let ret = if ret_view { "[u64]" } else { "u64" }
+        let tail = if ret_view { "sl" } else { "use_slice(sl) + std.buf_len<u64>(b)" }
+        return """
+fn t(c: bool) -> ${ret} {
+    let b = std.buf_new<u64>()
+    std.buf_push<u64>(mut b, 1u64)
+    let sl: [u64] = ${slice_call}
+${act_stmt}    ${tail}
+}
+"""
+    }
+    let act = osf_one(mut r, [
+        "row.s = mk_str()",
+        "row = Row { s: mk_long(), n: 2u64 }",
+        "bump_str(mut row.s)",
+    ])
+    let use_loop = osf_bool(mut r)
+    if !view_after {
+        return """
+fn t(mut row: Row) -> u64 {
+    let v: view str = row.s[0..2]
+    let n: u64 = v.len
+    ${act}
+    n + row.n
+}
+"""
+    }
+    if use_loop {
+        return """
+fn t(mut row: Row, c: bool) -> u64 {
+    let v: view str = row.s[0..2]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        if c { ${act} }
+        i = i + 1u64
+    }
+    v.len + row.n
+}
+"""
+    }
+    """
+fn t(mut row: Row) -> u64 {
+    let v: view str = row.s[0..2]
+    ${act}
+    v.len + row.n
+}
+"""
+}
+
+/// Zone 4: cyclic `Vec<Node>`, nested `provide { std.mem.Arena }`, and slice escape attempts.
+priv fn osf_gen_arena_graphs(mut r: OsfRng) -> str {
+    let shape = osf_pick(mut r, 4u64)
+    let escape = osf_bool(mut r)
+    if shape == 0u64 {
+        let borrow_view = osf_bool(mut r)
+        let view_lines = if borrow_view {
+            "        let n0: view Node = g.items[0u64]\n        std.Vec.push<Node>(mut g, Node { tag: 2u64, kids: std.Vec.new<u64>(), next: 0u64 })\n        n0.tag + std.Vec.len<Node>(g)"
+        } else {
+            "        std.buf_set<u64>(mut g.items[0u64].kids.items, 0u64, 1u64)\n        g.items[0u64].tag + g.items[1u64].next"
+        }
+        let body = if escape {
+            "    provide { std.mem.Arena } {\n        let s: [u64] = mk_arena_slice(2u64)\n        out = s\n    }\n"
+        } else {
+            ""
+        }
+        let param = if escape { "mut out: [u64]" } else { "" }
+        return """
+fn t(${param}) -> u64 {
+    let g = std.Vec.new<Node>()
+    let k0 = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut k0, 1u64)
+    let k1 = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut k1, 0u64)
+    std.Vec.push<Node>(mut g, Node { tag: 1u64, kids: move k0, next: 1u64 })
+    std.Vec.push<Node>(mut g, Node { tag: 2u64, kids: move k1, next: 0u64 })
+${body}    {
+${view_lines}
+    }
+}
+"""
+    }
+    if shape == 1u64 {
+        let join_mode = osf_pick(mut r, 3u64)
+        if escape {
+            let pick = if join_mode == 0u64 { "if c { a } else { b }" } else { "b" }
+            return """
+fn t(c: bool) -> [u64] {
+    provide { std.mem.Arena } {
+        let a: [u64] = mk_arena_slice(4u64)
+        provide { std.mem.Arena } {
+            let b: [u64] = mk_arena_slice(2u64)
+            ${pick}
+        }
+    }
+}
+"""
+        }
+        return """
+fn t(c: bool) -> u64 {
+    provide { std.mem.Arena } {
+        let a: [u64] = mk_arena_slice(4u64)
+        let inner = provide { std.mem.Arena } {
+            let b: [u64] = mk_arena_slice(2u64)
+            if c { b[0u64] } else { 1u64 }
+        }
+        a[0u64] = inner
+        a[0u64]
+    }
+}
+"""
+    }
+    if shape == 2u64 {
+        let alias_kind = osf_pick(mut r, 3u64)
+        if alias_kind == 0u64 {
+            return """
+fn t() -> u64 {
+    provide { std.mem.Arena } {
+        let a: [u64] = mk_arena_slice(4u64)
+        let b: [u64] = a
+        f2(mut a, mut b)
+        a[0u64]
+    }
+}
+"""
+        }
+        if alias_kind == 1u64 {
+            return """
+fn t(c: bool) -> u64 {
+    provide { std.mem.Arena } {
+        let a: [Row] = mk_arena_rows(2u64)
+        let b: [Row] = a
+        let v: view str = a[0u64].s
+        if c { b[0u64] = Row { s: "next", n: 2u64 } }
+        v.len
+    }
+}
+"""
+        }
+        return """
+fn t(c: bool) -> u64 {
+    provide { std.mem.Arena } {
+        let a: [u64] = mk_arena_slice(4u64)
+        let b: [u64] = mk_arena_slice(4u64)
+        let v: view u64 = a[0u64]
+        let y: [u64] = if c { a } else { b }
+        y[0u64] = 9u64
+        v
+    }
+}
+"""
+    }
+    if escape {
+        return """
+@inline fn take(f: || -> [u64] from { f }) -> [u64] from { f } { f() }
+fn t() -> [u64] {
+    provide { std.mem.Arena } {
+        take(|| -> [u64] { mk_arena_slice(4u64) })
+    }
+}
+"""
+    }
+    """
+fn t(mut out: [Row]) -> u64 {
+    provide { std.mem.Arena } {
+        let rs: [Row] = mk_arena_rows(2u64)
+        let _ = out.len
+        rs[0u64].s.len + rs[0u64].n
+    }
+}
+"""
+}
+
+/// Zone 5: `assert` / `let assert` / `requires` / `ensures` with live linear handles and
+/// `defer` / `errdefer`.
+priv fn osf_gen_trap_defer(mut r: OsfRng) -> str {
+    let shape = osf_pick(mut r, 4u64)
+    let use_defer = osf_bool(mut r)
+    let trap_in_branch = osf_bool(mut r)
+    if shape == 0u64 {
+        let consume = if use_defer {
+            "    defer drop_tok(move x)\n"
+        } else {
+            ""
+        }
+        let end_drop = if use_defer { "" } else { "    drop_tok(move x)\n" }
+        let trap_stmt = if trap_in_branch {
+            "    if ok { let _ = 1u64; assert false }\n"
+        } else if osf_bool(mut r) {
+            "    for i: u64 in 0u64..2u64 { let y = Token { id: i }; defer drop_tok(move y); assert ok }\n"
+        } else {
+            "    assert ok\n"
+        }
+        let in_defer = if use_defer && osf_bool(mut r) {
+            "    defer { assert ok; drop_tok(move x) }\n    ()\n"
+        } else {
+            "${consume}${trap_stmt}${end_drop}"
+        }
+        return "fn t(ok: bool) {\n    let x = Token { id: 1u64 }\n${in_defer}}\n"
+    }
+    if shape == 1u64 {
+        let use_errdefer = osf_bool(mut r)
+        let cleanup = if use_errdefer {
+            "    errdefer { let _ = drop_conn(move c) }\n"
+        } else {
+            "    defer { let _ = drop_conn(move c) }\n"
+        }
+        let tail_drop = if use_errdefer { "    let _ = drop_conn(move c)\n" } else { "" }
+        let do_assert = if osf_bool(mut r) {
+            "    let assert std.Option.Some { value: v } = opt\n"
+        } else {
+            "    assert ok\n    let v: u64 = 1u64\n"
+        }
+        return """
+fn t(opt: std.Option<u64>, ok: bool, n: u64) -> u64 fails { Bad } {
+    let c = Conn { name: "hi", id: 1u64 }
+${cleanup}${do_assert}    let _ = chk(n)?
+${tail_drop}    v
+}
+"""
+    }
+    if shape == 2u64 {
+        let with_ensures = osf_bool(mut r)
+        let with_req = osf_bool(mut r)
+        let req = if with_req { " requires n > 0i64" } else { "" }
+        let ens = if with_ensures { " ensures |r| r.id > 0u64" } else { "" }
+        let ret = if with_ensures { " -> Token" } else { "" }
+        let body = if with_ensures {
+            "    assert ok\n    Token { id: 1u64 }\n"
+        } else if trap_in_branch {
+            "    if ok { drop_tok(move x) } else { assert ok }\n"
+        } else {
+            "    defer drop_tok(move x)\n    assert ok\n"
+        }
+        let x_param = if with_ensures { "" } else { "move x: Token, " }
+        return "fn t(${x_param}n: i64, ok: bool)${ret}${req}${ens} {\n${body}}\n"
+    }
+    let sub = osf_pick(mut r, 3u64)
+    if sub == 0u64 {
+        return """
+fn t(move x: Token, ok: bool) -> u64 {
+    match x {
+        Token { id } if id > 0u64 => { assert ok; id }
+        Token { id } => id
+    }
+}
+"""
+    }
+    if sub == 1u64 {
+        return """
+fn t(move o: Mix, ok: bool) {
+    let m = move o
+    m.name = "next"
+    assert ok
+    let Mix { name, tok } = m
+    let _ = name
+    drop_tok(move tok)
+}
+"""
+    }
+    """
+fn t(move o: std.Option<Token>, ok: bool) {
+    assert ok
+    match move o {
+        std.Option.Some { value: x } => drop_tok(move x)
+        std.Option.None => ()
+    }
+}
+"""
+}
+
+priv fn osf_program_for_zone(zone: OsfZone, seed: u64) -> str {
+    let r = osf_rng(seed)
+    let body = match zone {
+        .Callbacks => osf_gen_callbacks(mut r)
+        .OpenSlots => osf_gen_open_slots(mut r)
+        .ReallocViews => osf_gen_realloc_views(mut r)
+        .ArenaGraphs => osf_gen_arena_graphs(mut r)
+        .TrapDefer => osf_gen_trap_defer(mut r)
+    }
+    "${OSF_PREAMBLE}${body}"
+}
+
+priv fn osf_program(seed: u64) -> str {
+    osf_program_for_zone(osf_zone_of(seed), seed)
+}
+
+// ---- verdict classification & reporting --------------------------------------------------
+
+priv enum OsfOwnVerdict {
+    Accepted { sig: blood.FactsSig }
+    Rejected { code: str }
+    Unsupported { what: str }
+}
+
+priv enum OsfGateKind {
+    Ok
+    VerifierEscape { rule: str }
+    InvalidBir
+    WriteGap
+    Rejected { code: str }
+    Unsupported { what: str }
+}
+
+priv struct OsfTally {
+    priv seeds: u64 = 0
+    priv typed: u64 = 0
+    priv skipped: u64 = 0
+    priv accepted: u64 = 0
+    priv rejected: u64 = 0
+    priv verifier_escapes: u64 = 0
+    priv write_gaps: u64 = 0
+    priv expand_divergences: u64 = 0
+    priv unstable: u64 = 0
+    priv unjudged: u64 = 0
+    priv shown: u64 = 0
+    priv seeds_per_zone: [u64; 5] = [0, 0, 0, 0, 0]
+    priv typed_per_zone: [u64; 5] = [0, 0, 0, 0, 0]
+    priv accepted_per_zone: [u64; 5] = [0, 0, 0, 0, 0]
+    priv keys: Vec<str> = []
+    priv counts: Vec<u64> = []
+    priv at: Map<str, u64> = Map.new()
+}
+
+priv fn osf_count(mut t: OsfTally, key: str) {
+    match t.at.lookup(key) {
+        Option.Some(i) => { t.counts[i] += 1 }
+        Option.None => {
+            t.at.insert(key.clone(), t.keys.len())
+            t.keys.push(key.clone())
+            t.counts.push(1)
+        }
+    }
+}
+
+priv fn osf_own_word(v: OsfOwnVerdict) -> str {
+    match v {
+        .Accepted { .. } => "accepted"
+        .Rejected { code } => code.clone()
+        .Unsupported { what } => "unsupported:${what}"
+    }
+}
+
+priv fn osf_check_own(g: blood.cfg.Cfg, env: blood.Sigs, callees: Vec<Option<blood.FactsSig>>) -> OsfOwnVerdict {
+    try {
+        let facts = check_body(g, env, callees)?
+        .Accepted { sig: facts.sig }
+    } catch {
+        blood.Rejected { diags } => {
+            .Rejected { code: if diags.len() > 0 { blood.code_name(diags[0].code) } else { "empty" } }
+        }
+        blood.Unsupported { feature, .. } => .Unsupported { what: blood.feature_name(feature) }
+    }
+}
+
+priv fn osf_compare_stability(v1: OsfOwnVerdict, v2: OsfOwnVerdict) -> Option<str> {
+    if v1 is .Accepted { sig: a } && v2 is .Accepted { sig: b } {
+        let diff = fz_sig_diff(a, b)
+        if diff == "" { Option.None } else { Option.Some("sig_diff:${diff}") }
+    } else {
+        let w1 = osf_own_word(v1)
+        let w2 = osf_own_word(v2)
+        if w1 == w2 { Option.None } else { Option.Some("${w1} then ${w2}") }
+    }
+}
+
+priv fn osf_compare_expand(closed_accepted: bool, expanded_verdict: str) -> bool {
+    closed_accepted
+        && expanded_verdict != "accepted"
+        && !expanded_verdict.starts_with("unsupported:")
+}
+
+priv fn osf_stage_of_verdict(verdict: str) -> str {
+    if verdict.starts_with("resolve:") { return "resolve" }
+    if verdict.starts_with("sig:") { return "sig" }
+    if verdict.starts_with("check:") { return "check" }
+    if verdict.starts_with("unsupported:") { return "unsupported" }
+    "own"
+}
+
+priv fn osf_gate_outcome(move pb: ProbeBody) -> OsfGateKind {
+    try {
+        let _ = gate_run_body(move pb)?
+        .Ok
+    } catch {
+        blood.prove.OwnInvalid { rule, .. } => .VerifierEscape { rule: blood.Name.name(rule) }
+        compiler.InvalidBir { .. } => .InvalidBir
+        blood.cfg.WriteGap.SlotRows
+        | blood.cfg.WriteGap.Shape
+        | blood.cfg.WriteGap.Expansion
+        | blood.cfg.WriteGap.Place
+        | blood.cfg.WriteGap.Control
+        | blood.cfg.WriteGap.Call
+        | blood.cfg.WriteGap.Arena
+        | blood.cfg.WriteGap.At { .. } => .WriteGap
+        blood.Rejected { diags } => {
+            .Rejected { code: if diags.len() > 0 { blood.code_name(diags[0].code) } else { "empty" } }
+        }
+        blood.Unsupported { feature, .. } => .Unsupported { what: blood.feature_name(feature) }
+    }
+}
+
+priv fn osf_say(text: str) needs { std.os.Libc } {
+    let _ = try std.os.eprint(text)
+    let path: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_OWN_SOUND_OUT") } ?? ""
+    if path.len > 0 {
+        let bs: Vec<u8> = []
+        for k in 0..text.len { bs.push(text.byte(k)) }
+        let _ = try {
+            let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 420u32)?
+            let _ = try std.os.write_all(fd, bs.view_of())
+            std.os.close_quiet(move fd)
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+}
+
+priv fn osf_show(mut t: OsfTally, head: str, src: str, always: bool) needs { std.os.Libc } {
+    if always || t.shown < OSF_SHOW_MAX {
+        t.shown += 1
+        osf_say("${head}\n----\n${src}----\n")
+    } else {
+        osf_say("${head}\n")
+    }
+}
+
+priv fn osf_record_gate(mut t: OsfTally, zone: OsfZone, seed: u64, src: str, outcome: OsfGateKind) needs { std.os.Libc } {
+    let zname = osf_zone_name(zone)
+    match outcome {
+        .Ok => { osf_count(mut t, "${zname}:gate:ok") }
+        .VerifierEscape { rule } => {
+            t.verifier_escapes += 1
+            osf_count(mut t, "VERIFIER_ESCAPE:${zname}:${rule}")
+            osf_show(mut t, "VERIFIER_ESCAPE zone=${zname} seed=${seed} rule=${rule}", src, true)
+        }
+        .InvalidBir => {
+            t.verifier_escapes += 1
+            osf_count(mut t, "VERIFIER_ESCAPE:invalid_bir:${zname}")
+            osf_show(mut t, "VERIFIER_ESCAPE:invalid_bir zone=${zname} seed=${seed}", src, true)
+        }
+        .WriteGap => {
+            t.write_gaps += 1
+            osf_count(mut t, "WRITE_GAP:${zname}")
+            osf_show(mut t, "WRITE_GAP zone=${zname} seed=${seed}", src, false)
+        }
+        .Rejected { code } => {
+            t.unstable += 1
+            osf_count(mut t, "UNSTABLE:gate_reject:${zname}:${code}")
+            osf_show(mut t, "UNSTABLE zone=${zname} seed=${seed} gate rejected accepted body: ${code}", src, true)
+        }
+        .Unsupported { what } => {
+            t.unjudged += 1
+            osf_count(mut t, "UNJUDGED:gate:${zname}:${what}")
+            osf_show(mut t, "UNJUDGED zone=${zname} seed=${seed} gate unsupported:${what}", src, false)
+        }
+    }
+}
+
+priv fn osf_record_stability(mut t: OsfTally, zone: OsfZone, seed: u64, src: str, v1: OsfOwnVerdict, v2: OsfOwnVerdict) needs { std.os.Libc } {
+    if osf_compare_stability(v1, v2) is Option.Some(diff) {
+        let zname = osf_zone_name(zone)
+        t.unstable += 1
+        osf_count(mut t, "UNSTABLE:${zname}:${diff}")
+        osf_show(mut t, "UNSTABLE zone=${zname} seed=${seed} ${diff}", src, true)
+    }
+}
+
+priv fn osf_run_expanded_verdict(src: str) -> str {
+    try {
+        compile_probe_expanded(src, ".t")?.verdict
+    } catch {
+        blood.Unsupported { feature, .. } => "unsupported:${blood.feature_name(feature)}"
+        blood.Rejected { diags } => {
+            if diags.len() > 0 { blood.code_name(diags[0].code) } else { "rejected" }
+        }
+        std.Malformed { .. } => "malformed"
+        NotFound {} => "not_found"
+    }
+}
+
+// ---- per-trial differential oracle -------------------------------------------------------
+
+priv fn osf_trial(seed: u64, strict: bool, mut tally: OsfTally) -> bool needs { std.os.Libc } {
+    let zone = osf_zone_of(seed)
+    let zi = osf_zone_index(zone)
+    let zname = osf_zone_name(zone)
+    let src = osf_program_for_zone(zone, seed)
+    tally.seeds += 1
+    tally.seeds_per_zone[zi] += 1
+
+    let esc_before = tally.verifier_escapes
+    let exp_before = tally.expand_divergences
+    let unstab_before = tally.unstable
+    let gap_before = tally.write_gaps
+    let unjudged_before = tally.unjudged
+
+    let closed_opt: Option<ProbeBody> = try {
+        Option.Some(compile_probe_closed(src, ".t")?)
+    } catch {
+        std.Malformed { .. } => {
+            tally.skipped += 1
+            osf_count(mut tally, "${zname}:skip:parse")
+            Option.None
+        }
+        NotFound {} => {
+            tally.skipped += 1
+            osf_count(mut tally, "${zname}:skip:not_found")
+            Option.None
+        }
+        blood.Rejected { diags } => {
+            let code = if diags.len() > 0 { blood.code_name(diags[0].code) } else { "rejected" }
+            tally.skipped += 1
+            osf_count(mut tally, "${zname}:skip:frontend:${code}")
+            Option.None
+        }
+        blood.Unsupported { feature, .. } => {
+            tally.unjudged += 1
+            osf_count(mut tally, "${zname}:unsupported:frontend:${blood.feature_name(feature)}")
+            Option.None
+        }
+    }
+    if closed_opt is Option.Some(closed) {
+        let stage = osf_stage_of_verdict(closed.verdict)
+        if stage == "resolve" || stage == "sig" || stage == "check" {
+            tally.skipped += 1
+            osf_count(mut tally, "${zname}:skip:${stage}:${closed.verdict}")
+        } else if stage == "unsupported" {
+            tally.unjudged += 1
+            osf_count(mut tally, "${zname}:${closed.verdict}")
+            osf_show(mut tally, "UNJUDGED zone=${zname} seed=${seed} ${closed.verdict}", src, false)
+        } else {
+            tally.typed += 1
+            tally.typed_per_zone[zi] += 1
+            osf_count(mut tally, "${zname}:own:${closed.verdict}")
+            if closed.verdict == "accepted" && closed.cfg.blocks.rows.len() > 0 {
+                tally.accepted += 1
+                tally.accepted_per_zone[zi] += 1
+                let v1 = osf_check_own(closed.cfg, closed.env, closed.callees)
+                let v2 = osf_check_own(closed.cfg, closed.env, closed.callees)
+                osf_record_stability(mut tally, zone, seed, src, v1, v2)
+                if osf_own_word(v1) != "accepted" {
+                    tally.unstable += 1
+                    osf_count(mut tally, "UNSTABLE:recheck:${zname}:${osf_own_word(v1)}")
+                    osf_show(mut tally, "UNSTABLE zone=${zname} seed=${seed} closed accepted then ${osf_own_word(v1)}", src, true)
+                }
+                let gate = osf_gate_outcome(move closed)
+                osf_record_gate(mut tally, zone, seed, src, gate)
+                let exp_v = osf_run_expanded_verdict(src)
+                if exp_v.starts_with("unsupported:") {
+                    tally.unjudged += 1
+                    osf_count(mut tally, "UNJUDGED:expand:${zname}:${exp_v}")
+                } else if osf_compare_expand(true, exp_v) {
+                    tally.expand_divergences += 1
+                    osf_count(mut tally, "EXPAND_DIVERGENCE:${zname}:${exp_v}")
+                    osf_show(mut tally, "EXPAND_DIVERGENCE zone=${zname} seed=${seed} closed=accepted expanded=${exp_v}", src, true)
+                } else {
+                    osf_count(mut tally, "${zname}:expand:accepted")
+                }
+            } else {
+                tally.rejected += 1
+            }
+        }
+    }
+
+    tally.verifier_escapes == esc_before
+        && tally.expand_divergences == exp_before
+        && tally.unstable == unstab_before
+        && (!strict || (tally.write_gaps == gap_before && tally.unjudged == unjudged_before))
+}
+
+priv fn osf_render(t: OsfTally) -> str {
+    let out = "OWN_SOUND_FUZZ: seeds=${t.seeds} typed=${t.typed} skipped=${t.skipped} accepted=${t.accepted} rejected=${t.rejected} verifier_escapes=${t.verifier_escapes} expand_divergences=${t.expand_divergences} unstable=${t.unstable} write_gaps=${t.write_gaps} unjudged=${t.unjudged}\n"
+    for zi in 0..OSF_ZONE_COUNT {
+        let z = osf_zone_of(zi)
+        out.push("  zone=${osf_zone_name(z)} seeds=${t.seeds_per_zone[zi]} typed=${t.typed_per_zone[zi]} accepted=${t.accepted_per_zone[zi]}\n")
+    }
+    let idx: Vec<u64> = [i for i in 0..t.keys.len()]
+    for i in 0..idx.len() {
+        let best = i
+        for j in (i + 1)..idx.len() {
+            if t.counts[idx[j]] > t.counts[idx[best]] { best = j }
+        }
+        if best != i { let tmp = idx[i]; idx[i] = idx[best]; idx[best] = tmp }
+    }
+    for i in idx { out.push("  ${t.counts[i]}  ${t.keys[i]}\n") }
+    out
+}
+
+// ---- tests -------------------------------------------------------------------------------
+
+test "own soundness fuzz: generator is deterministic and varies by seed and zone" {
+    assert osf_program_for_zone(.Callbacks, 10u64) == osf_program_for_zone(.Callbacks, 10u64)
+    assert osf_program_for_zone(.Callbacks, 10u64) != osf_program_for_zone(.Callbacks, 11u64)
+    assert osf_program_for_zone(.OpenSlots, 5u64) != osf_program_for_zone(.ReallocViews, 5u64)
+    assert osf_program_for_zone(.ArenaGraphs, 5u64) != osf_program_for_zone(.TrapDefer, 5u64)
+    assert osf_program(10u64) == osf_program_for_zone(osf_zone_of(10u64), 10u64)
+}
+
+test "own soundness fuzz: classifies planted verifier_escape and unstable verdicts" {
+    provide { std.os.Libc } {
+        let tally = OsfTally {}
+        osf_record_gate(mut tally, .Callbacks, 101u64, "fn planted() {}\n", .VerifierEscape { rule: "planted_rule" })
+        osf_record_gate(mut tally, .OpenSlots, 102u64, "fn planted_bir() {}\n", .InvalidBir)
+        osf_record_gate(mut tally, .ReallocViews, 103u64, "fn planted_gap() {}\n", .WriteGap)
+        assert tally.verifier_escapes == 2u64
+        assert tally.write_gaps == 1u64
+
+        let pb = compile_probe_closed("${OSF_PREAMBLE}fn t() -> u64 { 1u64 }", ".t")?
+        assert pb.verdict == "accepted"
+        let v1 = osf_check_own(pb.cfg, pb.env, pb.callees)
+        let .Accepted { sig: s1 } = v1 else { fail NotFound {} }
+        let s2 = s1.clone()
+        s2.total = !s1.total
+        osf_record_stability(mut tally, .ArenaGraphs, 104u64, "fn planted_sig() {}\n", .Accepted { sig: s1.clone() }, .Accepted { sig: s2 })
+        osf_record_stability(mut tally, .TrapDefer, 105u64, "fn planted_v() {}\n", .Accepted { sig: s1 }, .Rejected { code: "live_view" })
+        assert tally.unstable == 2u64
+        assert osf_gate_outcome(move pb) is .Ok
+
+        assert osf_compare_expand(true, "live_view")
+        assert !osf_compare_expand(true, "accepted")
+        assert !osf_compare_expand(true, "unsupported:closure")
+    }
+}
+
+test "own soundness fuzz: synthesized stress-zone probes agree across own, expand, and verify_bir_own" {
+    provide { std.os.Libc } {
+        let seeds = fz_env_u64("BLOOD_OWN_SOUND_SEEDS", 40u64)
+        let base = fz_env_u64("BLOOD_OWN_SOUND_BASE", 0u64)
+        let strict = (provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_OWN_SOUND_STRICT") } ?? "") == "1"
+        let tally = OsfTally {}
+        verify.property(name: "own_soundness_fuzz_stress_zones", seed: base, trials: seeds, shrink_replays: 16u64) { mut tape =>
+            let seed = tape.draw<u64>()
+            tape.show("seed", seed)
+            tape.show("zone", osf_zone_name(osf_zone_of(seed)))
+            osf_trial(seed, strict, mut tally)
+        }
+        osf_say(osf_render(tally))
+        for zi in 0..OSF_ZONE_COUNT {
+            assert tally.typed_per_zone[zi] > 0u64
+        }
+        assert tally.verifier_escapes == 0u64
+        assert tally.expand_divergences == 0u64
+        assert tally.unstable == 0u64
+        if strict {
+            assert tally.write_gaps == 0u64
+            assert tally.unjudged == 0u64
+        }
+    }
+}
