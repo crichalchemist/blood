@@ -64,13 +64,13 @@ priv fn emit_case_footer(mut out: str, slot: u64, needs_pool: bool) {
     out.push("}\n")
 }
 
-priv fn emit_callbacks_zone(mut out: str, slot: u64, seed: u64, mut r: std.rand.Rng, allow_fork: bool) {
+priv fn emit_callbacks_zone(mut out: str, slot: u64, seed: u64, mut r: std.rand.Rng, fork_pct: u64) {
     let tp = "C${slot}"
     let fp = "c${slot}"
     let wrap_depth = rng_range(mut r, 2u64, 3u64)
     let use_fn_ptr = rng_bool(mut r)
     let do_defer = rng_bool(mut r)
-    let do_fork = allow_fork && rng_bool(mut r)
+    let do_fork = rng_chance(mut r, fork_pct)
     let risky_fork = do_fork && rng_chance(mut r, 35u64)
     let rec_fuel = rng_range(mut r, 2u64, 5u64)
     let mix_salt = rng_next(mut r) & 0xFFFF_FFFFu64
@@ -450,7 +450,7 @@ priv fn emit_arena_graphs_zone(mut out: str, slot: u64, seed: u64, mut r: std.ra
     emit_case_footer(mut out, slot, false)
 }
 
-pub fn gen_own_case(seed: u64, slot: u64, allow_fork: bool) -> str {
+pub fn gen_own_case(seed: u64, slot: u64, fork_pct: u64) -> str {
     let r = rng_new(seed ^ 0xD1B5_4A32_D192_ED03u64)
     let zone = own_zone_of(seed)
     let tp = "C${slot}"
@@ -458,7 +458,7 @@ pub fn gen_own_case(seed: u64, slot: u64, allow_fork: bool) -> str {
     let out = "// seed: ${seed} zone: ${own_zone_name(zone)}\n"
     emit_preamble(mut out, tp, fp)
     match zone {
-        .Callbacks => emit_callbacks_zone(mut out, slot, seed, mut r, allow_fork)
+        .Callbacks => emit_callbacks_zone(mut out, slot, seed, mut r, fork_pct)
         .OpenSlots => emit_open_slots_zone(mut out, slot, seed, mut r)
         .ReallocViews => emit_realloc_views_zone(mut out, slot, seed, mut r)
         .ArenaGraphs => emit_arena_graphs_zone(mut out, slot, seed, mut r)
@@ -466,17 +466,17 @@ pub fn gen_own_case(seed: u64, slot: u64, allow_fork: bool) -> str {
     out
 }
 
-pub fn gen_own_single(seed: u64, allow_fork: bool) -> str {
+pub fn gen_own_single(seed: u64, fork_pct: u64) -> str {
     let out = "namespace fuzz;\n\n"
-    out.push(gen_own_case(seed, 0u64, allow_fork))
+    out.push(gen_own_case(seed, 0u64, fork_pct))
     out
 }
 
-pub fn gen_own_batch(seeds: [u64], allow_fork: bool) -> str {
+pub fn gen_own_batch(seeds: [u64], fork_pct: u64) -> str {
     let out = "namespace fuzz;\n"
     for i in 0u64..seeds.len() {
         out.push("\n")
-        out.push(gen_own_case(seeds[i], i, allow_fork))
+        out.push(gen_own_case(seeds[i], i, fork_pct))
     }
     out
 }

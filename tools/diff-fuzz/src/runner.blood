@@ -257,7 +257,7 @@ pub fn extract_crash_tag(detail: str) -> str {
 /// Returns a stable signature for `o`, preserving trap kinds and crash subclasses.
 pub fn outcome_signature(o: Outcome) -> str {
     match o {
-        .Value { .. } => "value"
+        .Value { value } => "value:${value}"
         .Trap { kind } => "trap:${kind}"
         .Crash { detail } => "crash:${extract_crash_tag(detail)}"
         .Failed { .. } => "failed"
@@ -721,7 +721,7 @@ pub fn slot_mismatch_kind(runs: [ModeRun], slot: u64) -> str {
 }
 
 /// Returns a deterministic mismatch signature preserving trap kinds and crash subclasses
-/// (e.g. "value_vs_crash:asan_heap-use-after-free"), or `""` when every backend agrees for `slot`.
+/// (e.g. "value:0_vs_crash:asan_heap-use-after-free"), or `""` when every backend agrees for `slot`.
 pub fn slot_mismatch_signature(runs: [ModeRun], slot: u64) -> str {
     let .Some(i) = first_mismatch_index(runs, slot) else { return "" }
     "${outcome_signature(runs[0u64].outcomes[slot])}_vs_${outcome_signature(runs[i].outcomes[slot])}"

@@ -339,11 +339,11 @@ priv fn check_signature_preserved_shrink() -> bool {
     // Deleting index 1 changes `asan_heap-use-after-free` into `asan_stack-buffer-overflow`;
     // shrinker must keep index 1 and still remove indices 0 and 2.
     let dd = ddmin_new(3u64)
-    let want = "value_vs_crash:asan_heap-use-after-free"
+    let want = "value:0_vs_crash:asan_heap-use-after-free"
     let steps: u64 = 0u64
     while ddmin_next(mut dd) is .Some(cand) {
         steps = steps + 1u64
-        let sig = if cand.contains(1u64) { want } else { "value_vs_crash:asan_stack-buffer-overflow" }
+        let sig = if cand.contains(1u64) { want } else { "value:0_vs_crash:asan_stack-buffer-overflow" }
         ddmin_record(mut dd, sig == want)
         if steps > 32u64 { return false }
     }
@@ -353,7 +353,7 @@ priv fn check_signature_preserved_shrink() -> bool {
 priv fn check_advisory_format() -> bool {
     let md = render_advisory_md(
         77u64,
-        "value_vs_crash:asan_heap-use-after-free",
+        "value:0_vs_crash:asan_heap-use-after-free",
         "blood 0.0.26",
         "51c4380d5",
         "linux x86_64",

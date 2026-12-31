@@ -3031,7 +3031,8 @@ test "outcome_signature preserves sanitizer and trap classes for shrinker stabil
     assert outcome_signature(sigv) == "crash:signal_11"
     assert outcome_signature(scrub) == "crash:scrub_0xdd"
     assert outcome_signature(trap) == "trap:use_after_free"
-    assert outcome_signature(val) == "value"
+    assert outcome_signature(val) == "value:0"
+    assert outcome_signature(Outcome.Value { value: "1" }) != outcome_signature(Outcome.Value { value: "2" })
 
     let r_ok = ModeRun { mode: .LlvmDev, exit_status: "code(0)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [Outcome.Value { value: "0" }], raw_details: [""] }
     let r_ok2 = ModeRun { mode: .LlvmDev, exit_status: "code(0)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [val], raw_details: [""] }
@@ -3039,7 +3040,7 @@ test "outcome_signature preserves sanitizer and trap classes for shrinker stabil
     let r_sbo = ModeRun { mode: .AsanDev, exit_status: "signal(6)", timed_out: false, parse_error: "", stdout: "", stderr: "", outcomes: [sbo], raw_details: [""] }
     let runs_uaf = [r_ok, r_uaf]
     let runs_sbo = [r_ok2, r_sbo]
-    assert slot_mismatch_signature(runs_uaf, 0u64) == "value_vs_crash:asan_heap-use-after-free"
+    assert slot_mismatch_signature(runs_uaf, 0u64) == "value:0_vs_crash:asan_heap-use-after-free"
     assert slot_mismatch_signature(runs_uaf, 0u64) != slot_mismatch_signature(runs_sbo, 0u64)
     assert outcome_signature(Outcome.Crash { detail: "runtime error: UndefinedBehaviorSanitizer" }) == "crash:ubsan"
     assert outcome_signature(Outcome.Crash { detail: "unexpected crash" }) == "crash:other"
@@ -3069,7 +3070,7 @@ test "shrinker preserves exact failure signature and formats SECURITY.md advisor
         let adv_path = save_advisory(
             temp.path(),
             77u64,
-            "value_vs_crash:asan_heap-use-after-free",
+            "value:0_vs_crash:asan_heap-use-after-free",
             "blood 0.0.26",
             "51c4380d5",
             "linux x86_64",
@@ -3081,15 +3082,15 @@ test "shrinker preserves exact failure signature and formats SECURITY.md advisor
         assert adv_path == std.path.join(temp.path(), "advisory-seed-77.md")
         let disk_md = std.sys.Fs.read_text(adv_path)?
         assert disk_md.contains("blood 0.0.26")
-        assert disk_md.contains("value_vs_crash:asan_heap-use-after-free")
+        assert disk_md.contains("value:0_vs_crash:asan_heap-use-after-free")
         assert disk_md.contains("120 -> 14 lines (`repro-seed-77.blood`)")
     }
 }
 
 test "own_gen is deterministic, safe, heap-sized, and covers all four non-cdylib stress zones" {
-    let a = gen_own_single(11u64, false)
-    let b = gen_own_single(11u64, false)
-    let c = gen_own_single(12u64, false)
+    let a = gen_own_single(11u64, 0u64)
+    let b = gen_own_single(11u64, 0u64)
+    let c = gen_own_single(12u64, 0u64)
     assert a == b && a != c
     assert !a.contains("unsafe") && !a.contains("std.Unsafe") && !a.contains("std.rt.")
     assert a.contains("pub fn case_0() -> u64") && a.contains("test \"t_0\"")
@@ -3099,7 +3100,7 @@ test "own_gen is deterministic, safe, heap-sized, and covers all four non-cdylib
     let saw_arena = false
     let saw_heap = false
     for s in 1u64..48u64 {
-        let src = gen_own_single(s, true)
+        let src = gen_own_single(s, 100u64)
         if src.contains("blood-own-fuzz-heap-payload-0123456789") { saw_heap = true }
         if src.contains("_wrap_cb(") || src.contains("_rec_cb(") { saw_cb = true }
         if src.contains("struct C0_GNode<") && src.contains("Vec.push") { saw_open = true }
@@ -3107,6 +3108,10 @@ test "own_gen is deterministic, safe, heap-sized, and covers all four non-cdylib
         if src.contains("provide { std.mem.Arena }") && src.contains("_GraphNode") { saw_arena = true }
     }
     assert saw_heap && saw_cb && saw_open && saw_realloc && saw_arena
+    let no_fork = gen_own_single(4u64, 0u64)
+    let always_fork = gen_own_single(4u64, 100u64)
+    assert !no_fork.contains("std.tasks.")
+    assert always_fork.contains("pub fn case_0() -> u64 needs { std.tasks.Tasks }")
 }
 
 test "export_unwind classifies ASan/UBSan, UAF, deadlock, and skipped-defer leaks distinctly" {
@@ -3255,9 +3260,9 @@ exit 2
         assert std.sys.Fs.exists(std.path.join(out_dir, "advisory-seed-3.md"))?
         let adv1 = std.sys.Fs.read_text(std.path.join(out_dir, "advisory-seed-1.md"))?
         assert adv1.contains("blood 0.0.26-test")
-        assert adv1.contains("value_vs_crash:asan_heap-use-after-free")
+        assert adv1.contains("value:0_vs_crash:asan_heap-use-after-free")
         assert adv1.contains("--asan")
         let adv3 = std.sys.Fs.read_text(std.path.join(out_dir, "advisory-seed-3.md"))?
-        assert adv3.contains("value_vs_crash:asan_stack-buffer-overflow")
+        assert adv3.contains("value:0_vs_crash:asan_stack-buffer-overflow")
     }
 }

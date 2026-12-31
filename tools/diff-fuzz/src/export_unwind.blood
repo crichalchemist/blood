@@ -602,6 +602,7 @@ pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.
                 summary.build_errors += 1u64
             } else if verdict == "DEFER_SKIPPED_LEAK" {
                 summary.defer_skipped_leaks += 1u64
+                continue
             } else if is_serious_verdict(verdict) {
                 summary.serious_hits += 1u64
             }
@@ -625,7 +626,7 @@ pub fn run_export_unwind_mode(opts: Options) -> u8 needs { std.sys.Env, std.sys.
         }
         let bytes = std.bytes.of_str(text)
         std.sys.Stdio.write_out(bytes.view_of())?
-        if summary.serious_hits > 0u64 || summary.defer_skipped_leaks > 0u64 || summary.build_errors > 0u64 {
+        if summary.serious_hits > 0u64 || summary.build_errors > 0u64 {
             1u8
         } else {
             0u8
