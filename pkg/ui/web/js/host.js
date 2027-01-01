@@ -1,5 +1,7 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, WHEEL_PHASE, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
 import { bindEditor } from './editor.js'
+import { bindVisualViewport } from './viewport.js'
+import { createTouchScroller } from './touch.js'
 import { openWindow } from './window.js'
 import { load, renderer } from './render.js'
 
@@ -49,12 +51,15 @@ export function ensureOverlayCanvases(surface, access) {
 
 const HOST_STYLE_ID = 'blood-ui-host-style'
 const HOST_STYLE_CSS = `@layer blood-ui-host {
-  #surface { position: relative; }
+  #surface { position: relative; touch-action: pan-y pinch-zoom; }
   #surface > :is(canvas, #access, #access-overlay),
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
   :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  @media (pointer: coarse) {
+    :is(#access, #access-overlay) input { font-size: 16px; }
+  }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: 2px; }
   @media (forced-colors: none) {
@@ -1227,10 +1232,10 @@ export async function start(opts = {}) {
     return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null
   }
 
-  function point(type, e) {
+  function point(type, e, now) {
     const pt = readPoint(e)
     if (!pt) return false
-    send(type, 0, pt[0], pt[1])
+    send(type, 0, pt[0], pt[1], now)
     return true
   }
 
@@ -1248,6 +1253,15 @@ export async function start(opts = {}) {
     if (!hasTabIndex && typeof surface.setAttribute === 'function') {
       surface.setAttribute('tabindex', '-1')
       cleanups.push(() => surface.removeAttribute?.('tabindex'))
+    }
+    if (captureScroll && surface.style) {
+      const hadTouchAction = Object.prototype.hasOwnProperty.call(surface.style, 'touchAction')
+      const prevTouchAction = surface.style.touchAction
+      surface.style.touchAction = 'pinch-zoom'
+      cleanups.push(() => {
+        if (hadTouchAction || prevTouchAction !== undefined) surface.style.touchAction = prevTouchAction
+        else delete surface.style.touchAction
+      })
     }
     addAttrOnce(back, 'aria-hidden', 'true')
     addAttrOnce(labelsEl, 'aria-hidden', 'true')
@@ -1285,14 +1299,28 @@ export async function start(opts = {}) {
     }, () => lastInputWasPointer, resolveFocusMode)
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
+    const touch = createTouchScroller({
+      isActive: () => !tornDown && !ui.dead,
+      isCaptured: () => !!lastFrame?.pointerCapture,
+      isReducedMotion: () => typeof matchMedia === 'function' && !!matchMedia('(prefers-reduced-motion: reduce)').matches,
+      isEditable: isEditableTarget,
+      onMove: (x, y) => { send(ev.move, 0, x, y) },
+      onUp: (x, y) => { send(ev.up, 0, x, y) },
+      onCancel: () => { send(ev.cancel) },
+      onScroll: (mods, sx, sy, now) => !!send(ev.scroll, mods, sx, sy, now),
+      onLeave: () => { send(ev.move, 0, -16, -16) },
+    })
+    cleanups.push(() => touch.reset())
     const onPointerUp = e => {
       if (pointer === null || pointer !== e.pointerId) return
       releasePointer()
+      if (touch.end(e, readPoint(e))) return
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
       if (pointer === null || e.pointerId !== pointer) return
       releasePointer()
+      if (touch.isTracking(e.pointerId)) { touch.cancel(); return }
       send(ev.cancel)
     }
     // Clear post-blur and pending-Tab state on any pointerdown (including outside #surface)
@@ -1309,11 +1337,23 @@ export async function start(opts = {}) {
       sync?.noteTab(false)
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
-      if (pointer !== null || e.button !== 0 || !e.isPrimary) return
-      if (isInputElement(e.target)) {
-        if (point(ev.down, e)) send(ev.cancel)
+      // Share one timestamp between momentum CANCELLED and EV_DOWN so Scene's
+      // stop-tap latch (is_fling_cancel_down) matches time_ns exactly.
+      const now = performance.now()
+      const isPrimaryLeft = pointer === null && e.button === 0 && e.isPrimary
+      const stopPhase = isPrimaryLeft ? WHEEL_PHASE.cancelled : WHEEL_PHASE.ended
+      touch.stopFling(stopPhase, now)
+      if (tornDown || ui.dead) return
+      if (e.pointerType === 'touch' && (!e.isPrimary || (pointer !== null && e.pointerId !== pointer))) {
+        if (touch.isTracking()) { releasePointer(); touch.cancel() }
         return
       }
+      if (!isPrimaryLeft) return
+      if (isInputElement(e.target)) {
+        if (point(ev.down, e, now)) send(ev.cancel)
+        return
+      }
+      if (e.pointerType === 'touch' && isEditableTarget(e.target)) return
       e.preventDefault()
       const pt = readPoint(e)
       if (!pt) return
@@ -1335,7 +1375,10 @@ export async function start(opts = {}) {
           window.removeEventListener('pointercancel', onPointerCancel, capture)
         }
       }
-      const frame = send(ev.down, 0, pt[0], pt[1])
+      const frame = send(ev.down, 0, pt[0], pt[1], now)
+      if (frame && !tornDown && !ui.dead && pointer === e.pointerId) {
+        touch.begin(e, pt, !!frame.pointerCapture)
+      }
       if (frame && !tornDown && !access.contains(e.target) && !accessOverlay.contains(e.target)
           && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
           && document.activeElement !== surface) {
@@ -1343,15 +1386,34 @@ export async function start(opts = {}) {
       }
     })
     listen(surface, 'pointermove', e => {
+      if (e.pointerType === 'touch') {
+        if (pointer !== null && e.pointerId === pointer) touch.move(e, readPoint(e))
+        return
+      }
       if (isInputElement(e.target)) return
-      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
+      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) {
+        // Phased momentum still hit-tests Scene's pointer_x/pointer_y; end any
+        // active touch fling before a mouse/pen move overwrites that anchor.
+        touch.stopFling(WHEEL_PHASE.ended)
+        if (tornDown || ui.dead) return
+        point(ev.move, e)
+      }
     })
     listen(surface, 'pointerup', onPointerUp)
-    listen(surface, 'pointerleave', () => { if (pointer === null) send(ev.move, 0, -16, -16) })
+    // Touch hover clearing is owned by touch.js so synthetic post-up pointerleave
+    // cannot overwrite Scene's pointer_x/pointer_y to (-1, -1) during a fling.
+    listen(surface, 'pointerleave', e => {
+      if (pointer !== null || e?.pointerType === 'touch') return
+      touch.stopFling(WHEEL_PHASE.ended)
+      if (!tornDown && !ui.dead) send(ev.move, 0, -16, -16)
+    })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
     listen(surface, 'wheel', e => {
-      if (tornDown || ui.dead || e.defaultPrevented || e.ctrlKey || e.metaKey) return
+      if (tornDown || ui.dead) return
+      touch.stopFling(WHEEL_PHASE.ended)
+      if (tornDown || ui.dead) return
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey) return
       if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
       const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
       // EV_SCROLL uses content-motion sign (+a content right, +b content down); DOM wheel is viewport-offset.
@@ -1427,6 +1489,7 @@ export async function start(opts = {}) {
     })
     listen(window, 'blur', () => {
       sync?.noteTab(false)
+      touch.blur()
       releasePointer()
       send(ev.cancel)
       blurredSinceInput = true
@@ -1434,6 +1497,10 @@ export async function start(opts = {}) {
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
+    bindVisualViewport(surface, {
+      listen, cleanups, isActive: () => !tornDown && !ui.dead,
+      inSurface, isEditable: isEditableTarget, onResize: resize,
+    })
     // Canvas 2D context restoration clears the backing bitmap without firing resize.
     const onContextRestored = () => {
       if (tornDown || ui.dead) return
