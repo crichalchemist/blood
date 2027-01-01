@@ -4349,6 +4349,43 @@ test "volatile_load_at and volatile_store_at write one BirOp of the value's exac
     }
 }
 
+test "write_intrinsic lowers all 16 x86-64 system intrinsics to BirOp.X64System" {
+    let fx = writer_fixture()
+    let u64_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U64 })
+    let u32_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U32 })
+    let u16_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U16 })
+    let u8_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U8 })
+    let regs: Vec<u32> = [u64_ty, u32_ty, u16_ty, u8_ty, u64_ty, u8_ty]
+    let oi: OpId = blood.Ordinal.of(0)
+    let no_targs: Vec<blood.TyId> = []
+    let orig: Option<u32> = .Some(11)
+    let memo = LayoutMemos {}
+    let no_args: Vec<Arg> = []
+    for (row, want) in [
+        (blood.intrinsics.IntrinsicId.X64Cli, compiler.X64SystemOp.Cli),
+        (.X64Sti, .Sti), (.X64Hlt, .Hlt), (.X64Ud2, .Ud2), (.X64ClearFsGs, .ClearFsGs),
+        (.X64ReadCr0, .ReadCr0), (.X64ReadCr2, .ReadCr2), (.X64ReadCr3, .ReadCr3), (.X64ReadCr4, .ReadCr4),
+    ] {
+        let out: Vec<compiler.BirInst> = []
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: no_args, type_args: no_targs, regs, origin: orig }, row, mut memo, mut out)?
+        assert out.len() == 1 && out[0].origin == orig
+        assert out[0].op is .X64System { dst: 4, op, a: .None, b: .None } && op == want
+    }
+    let out1: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 5, args: [.Temp { temp: blood.Ordinal.of(2) }], type_args: no_targs, regs, origin: orig }, .X64InU8, mut memo, mut out1)?
+    assert out1.len() == 1 && out1[0].op is .X64System { dst: 5, op: .InU8, a: .Some(2), b: .None }
+    let out2: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: [.Temp { temp: blood.Ordinal.of(0) }, .Temp { temp: blood.Ordinal.of(2) }], type_args: no_targs, regs, origin: orig }, .X64Lgdt, mut memo, mut out2)?
+    assert out2.len() == 1 && out2[0].op is .X64System { dst: 4, op: .Lgdt, a: .Some(0), b: .Some(2) }
+    let out3: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: [.Temp { temp: blood.Ordinal.of(1) }, .Temp { temp: blood.Ordinal.of(1) }], type_args: no_targs, regs, origin: orig }, .X64CpuidEaxEbx, mut memo, mut out3)?
+    assert out3.len() == 1 && out3[0].op is .X64System { dst: 4, op: .CpuidEaxEbx, a: .Some(1), b: .Some(1) }
+}
+
 priv fn irq_plain_fx(with_catch: bool, interrupt: Option<BlockId>) -> (Cfg, WriteEnv, TempId, OpId) {
     let err_slot = blood.SlotPath { slots: [0u16] }
     let g = Cfg { entry: blood.Ordinal.of(0) }

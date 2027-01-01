@@ -445,7 +445,10 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
         | .StrByte | .StrConcat | .StrFromChar | .StrFromUtf8Unchecked | .StrLen | .StrPush | .CryptoSha256Blocks | .Crc32IeeeUpdate | .TryCryptoAesCtrXor
         | .TryCryptoGhashBlocks | .TryCryptoSha512Blocks | .TryCryptoSha1Blocks => IntrinsicXfer.Clear
         // Raw runtime memory, cell, state, and trap ops; CellLoadAt and RtSliceMutAt lower to raw CellLoad without slot loans.
-        .CellLoadAt | .CellStoreAt | .VolatileLoadAt | .VolatileStoreAt | .RtAlloc | .RtFree
+        .CellLoadAt | .CellStoreAt | .VolatileLoadAt | .VolatileStoreAt
+        | .X64Cli | .X64Sti | .X64Hlt | .X64Ud2 | .X64ReadCr0 | .X64ReadCr2 | .X64ReadCr3 | .X64ReadCr4
+        | .X64ClearFsGs | .X64Lgdt | .X64Lidt | .X64Ltr | .X64InU8 | .X64OutU8 | .X64CpuidEaxEbx | .X64CpuidEcxEdx
+        | .RtAlloc | .RtFree
         | .RtFreeGuarded | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtLoadU64 | .RtLoadU8 | .RtStoreU64 | .RtStoreU8 | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStrFromParts
         | .RtStrParts | .RtBufFromParts | .RtJobParts | .RtSlicePtr | .RtSliceMutAt | .RtTrap

@@ -243,6 +243,15 @@ pub enum BirOp {
     VolatileStore { @compiler.BirIds(role: "reg", access: "read") addr: u32, @compiler.BirIds(role: "reg", access: "read") val: u32, width: AtomWidth },
     /// Structured fork outcome-box protocol step (verified in `blood.prove`).
     Fork { step: BirForkOp },
+    /// Bare-metal x86-64 privileged/system instruction (direct bare-x64 backend only).
+    X64System { @compiler.BirIds(role: "reg", access: "def") dst: u32, op: X64SystemOp, @compiler.BirIds(role: "reg", access: "read") a: Option<u32>, @compiler.BirIds(role: "reg", access: "read") b: Option<u32> },
+}
+
+/// Bare-metal x86-64 privileged/system operations (read-only CR0/2/3/4; no write-CR variants).
+@derive(bind.Pack, Eq, Copy)
+pub enum X64SystemOp {
+    Cli, Sti, Hlt, Ud2, ReadCr0, ReadCr2, ReadCr3, ReadCr4,
+    ClearFsGs, Lgdt, Lidt, Ltr, InU8, OutU8, CpuidEaxEbx, CpuidEcxEdx,
 }
 
 @derive(bind.Pack, compiler.BirIds, Copy)
@@ -364,7 +373,7 @@ pub fn bir_op_family(op: BirOp) -> BirOpFamily {
         | BirOp.TestCheck | BirOp.TargetLinux | BirOp.SiteHere | BirOp.Call | BirOp.MakeFn | BirOp.MakeStackFn | BirOp.CallFn
         | BirOp.CCall | BirOp.AtomicLoad | BirOp.AtomicStore | BirOp.AtomicRmw | BirOp.AtomicCmpXchg
         | BirOp.AtomicFence | BirOp.AtomicAddr | BirOp.CellLoad | BirOp.CellStore | BirOp.Park
-        | BirOp.Fork
+        | BirOp.Fork | BirOp.X64System
         | BirOp.RtAlloc | BirOp.RtFree | BirOp.RtFreeGuarded | BirOp.RtBufFromParts | BirOp.TypeSize | BirOp.RtCellAddr | BirOp.CurrentTid | BirOp.TargetOs => BirOpFamily.Inst,
         BirOp.LaneGet | BirOp.MonotonicNs | BirOp.WallNs | BirOp.PerfCounter | BirOp.HostIo
         | BirOp.RtLoadU8 | BirOp.RtLoadU64 | BirOp.RtStoreU8 | BirOp.RtStoreU64

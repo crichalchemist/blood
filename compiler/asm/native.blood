@@ -849,9 +849,93 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .CryptoSha512Blocks { .. } => fail NativeGap.Op(.CryptoSha512Blocks)
         .CryptoSha1Blocks { .. } => fail NativeGap.Op(.CryptoSha1Blocks)
         .Fork { step } => c.fork(b, step)?
+        .X64System { dst, op: sys, a, b: b_op } => c.x64_system(b, dst, sys, a, b_op)?
         .VolatileLoad => fail .Op(.VolatileLoad)
         .VolatileStore => fail .Op(.VolatileStore)
         .HostIo => fail NativeGap.Op(.HostIo)
+    }
+}
+
+priv fn NativeCode.x64_system(
+    mut c: NativeCode, b: NativeBody, dst: u32, op: X64SystemOp, a: Option<u32>, b_op: Option<u32>,
+) fails { NativeGap } {
+    if !c.bare() { fail .Op(.X64SystemBareOnly) }
+    match op {
+        .Cli => { cli(mut c.x); c.imm(.Acc, 0); c.put(b, dst, .Acc)? }
+        .Sti => { sti(mut c.x); c.imm(.Acc, 0); c.put(b, dst, .Acc)? }
+        .Hlt => { hlt(mut c.x); c.imm(.Acc, 0); c.put(b, dst, .Acc)? }
+        .Ud2 => { ud2(mut c.x); c.imm(.Acc, 0); c.put(b, dst, .Acc)? }
+        .ClearFsGs => {
+            xor_eax_eax(mut c.x)
+            mov_sreg(mut c.x, 4u8, .Rax)
+            mov_sreg(mut c.x, 5u8, .Rax)
+            c.put(b, dst, .Acc)?
+        }
+        .ReadCr0 => { mov_r_cr(mut c.x, .Rax, 0u8); c.put(b, dst, .Acc)? }
+        .ReadCr2 => { mov_r_cr(mut c.x, .Rax, 2u8); c.put(b, dst, .Acc)? }
+        .ReadCr3 => { mov_r_cr(mut c.x, .Rax, 3u8); c.put(b, dst, .Acc)? }
+        .ReadCr4 => { mov_r_cr(mut c.x, .Rax, 4u8); c.put(b, dst, .Acc)? }
+        .Lgdt | .Lidt => {
+            let .Some(base_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            let .Some(lim_r) = b_op else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Tmp, base_r)?
+            c.get(b, .Ptr, lim_r)?
+            sub_ri(mut c.x, .Rsp, 16i32)
+            c.write(.Sp, 0, .Ptr, 2)
+            c.st(.Sp, 2, .Tmp)
+            if op is .Lgdt { lgdt_mem(mut c.x, mem_operand(.Rsp, 0)) }
+            else { lidt_mem(mut c.x, mem_operand(.Rsp, 0)) }
+            add_ri(mut c.x, .Rsp, 16i32)
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .Ltr => {
+            let .Some(sel_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Acc, sel_r)?
+            ltr_r16(mut c.x, .Rax)
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .InU8 => {
+            let .Some(port_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .A2, port_r)?
+            xor_eax_eax(mut c.x)
+            in_al_dx(mut c.x)
+            c.put(b, dst, .Acc)?
+        }
+        .OutU8 => {
+            let .Some(port_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            let .Some(val_r) = b_op else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Tmp, port_r)?
+            c.get(b, .Ptr, val_r)?
+            c.mov(.A2, .Tmp)
+            c.mov(.Acc, .Ptr)
+            out_dx_al(mut c.x)
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .CpuidEaxEbx | .CpuidEcxEdx => {
+            let .Some(leaf_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            let .Some(subleaf_r) = b_op else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Tmp, leaf_r)?
+            c.get(b, .Ptr, subleaf_r)?
+            c.mov(.Acc, .Tmp)
+            c.mov(.A3, .Ptr)
+            sub_ri(mut c.x, .Rsp, 16i32)
+            mov_mem_r(mut c.x, mem_operand(.Rsp, 0), .Rbx)
+            cpuid(mut c.x)
+            if op is .CpuidEaxEbx {
+                shift_imm(mut c.x, .Shl, .Rax, 32u8)
+                or_rr(mut c.x, .Rax, .Rbx)
+            } else {
+                shift_imm(mut c.x, .Shl, .Rcx, 32u8)
+                or_rr(mut c.x, .Rcx, .Rdx)
+                mov_rr(mut c.x, .Rax, .Rcx)
+            }
+            mov_r_mem(mut c.x, .Rbx, mem_operand(.Rsp, 0))
+            add_ri(mut c.x, .Rsp, 16i32)
+            c.put(b, dst, .Acc)?
+        }
     }
 }
 

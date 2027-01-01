@@ -87,6 +87,8 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.RtBufFromParts
         | blood.intrinsics.IntrinsicId.RtSlicePtr | blood.intrinsics.IntrinsicId.RtSliceMutAt | blood.intrinsics.IntrinsicId.RtBindBorrow
         | .VolatileLoadAt | .VolatileStoreAt
+        | .X64Cli | .X64Sti | .X64Hlt | .X64Ud2 | .X64ReadCr0 | .X64ReadCr2 | .X64ReadCr3 | .X64ReadCr4
+        | .X64ClearFsGs | .X64Lgdt | .X64Lidt | .X64Ltr | .X64InU8 | .X64OutU8 | .X64CpuidEaxEbx | .X64CpuidEcxEdx
         | .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox => .Rt
         blood.intrinsics.IntrinsicId.AtomicAddr | blood.intrinsics.IntrinsicId.AtomicCompareExchange
         | blood.intrinsics.IntrinsicId.AtomicCompareExchangeAt
@@ -811,6 +813,22 @@ priv fn write_rt_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicId,
             write_fork_intrinsic(ctx, row, mut out)?
             return
         }
+        .X64Cli => .X64System { dst, op: .Cli, a: .None, b: .None }
+        .X64Sti => .X64System { dst, op: .Sti, a: .None, b: .None }
+        .X64Hlt => .X64System { dst, op: .Hlt, a: .None, b: .None }
+        .X64Ud2 => .X64System { dst, op: .Ud2, a: .None, b: .None }
+        .X64ReadCr0 => .X64System { dst, op: .ReadCr0, a: .None, b: .None }
+        .X64ReadCr2 => .X64System { dst, op: .ReadCr2, a: .None, b: .None }
+        .X64ReadCr3 => .X64System { dst, op: .ReadCr3, a: .None, b: .None }
+        .X64ReadCr4 => .X64System { dst, op: .ReadCr4, a: .None, b: .None }
+        .X64ClearFsGs => .X64System { dst, op: .ClearFsGs, a: .None, b: .None }
+        .X64Lgdt => .X64System { dst, op: .Lgdt, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
+        .X64Lidt => .X64System { dst, op: .Lidt, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
+        .X64Ltr => .X64System { dst, op: .Ltr, a: .Some(write_arg(ctx.args[0])?), b: .None }
+        .X64InU8 => .X64System { dst, op: .InU8, a: .Some(write_arg(ctx.args[0])?), b: .None }
+        .X64OutU8 => .X64System { dst, op: .OutU8, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
+        .X64CpuidEaxEbx => .X64System { dst, op: .CpuidEaxEbx, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
+        .X64CpuidEcxEdx => .X64System { dst, op: .CpuidEcxEdx, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
         _ => fail WriteGap.Shape
     }
     out.push(write_inst(move one, Option.None, origin))

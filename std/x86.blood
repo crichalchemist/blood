@@ -1,0 +1,52 @@
+/// Bare-metal x86-64 system and privileged CPU operations.
+///
+/// Every wrapper requires `std.Unsafe` and lowers only on the direct bare-x64
+/// backend (`x86_64-unknown-none`, `KernelFrameMode.BareNoRedZone`); hosted
+/// native, ARM64, and LLVM lanes fail closed. Control-register access is
+/// strictly read-only (`read_cr0`/`2`/`3`/`4`): no write-CR intrinsic exists.
+namespace std.x86
+
+priv fn x64_cli() -> u64 = @intrinsic("x64_cli")
+priv fn x64_sti() -> u64 = @intrinsic("x64_sti")
+priv fn x64_hlt() -> u64 = @intrinsic("x64_hlt")
+priv fn x64_ud2() -> u64 = @intrinsic("x64_ud2")
+priv fn x64_clear_fs_gs() -> u64 = @intrinsic("x64_clear_fs_gs")
+priv fn x64_read_cr0() -> u64 = @intrinsic("x64_read_cr0")
+priv fn x64_read_cr2() -> u64 = @intrinsic("x64_read_cr2")
+priv fn x64_read_cr3() -> u64 = @intrinsic("x64_read_cr3")
+priv fn x64_read_cr4() -> u64 = @intrinsic("x64_read_cr4")
+priv fn x64_lgdt(base: u64, limit: u16) -> u64 = @intrinsic("x64_lgdt")
+priv fn x64_lidt(base: u64, limit: u16) -> u64 = @intrinsic("x64_lidt")
+priv fn x64_ltr(sel: u16) -> u64 = @intrinsic("x64_ltr")
+priv fn x64_in_u8(port: u16) -> u8 = @intrinsic("x64_in_u8")
+priv fn x64_out_u8(port: u16, val: u8) -> u64 = @intrinsic("x64_out_u8")
+priv fn x64_cpuid_eax_ebx(leaf: u32, subleaf: u32) -> u64 = @intrinsic("x64_cpuid_eax_ebx")
+priv fn x64_cpuid_ecx_edx(leaf: u32, subleaf: u32) -> u64 = @intrinsic("x64_cpuid_ecx_edx")
+
+pub fn cli() needs { std.Unsafe } { let _ = x64_cli() }
+pub fn sti() needs { std.Unsafe } { let _ = x64_sti() }
+pub fn hlt() needs { std.Unsafe } { let _ = x64_hlt() }
+pub fn ud2() needs { std.Unsafe } { let _ = x64_ud2() }
+pub fn clear_fs_gs() needs { std.Unsafe } { let _ = x64_clear_fs_gs() }
+
+pub fn read_cr0() -> u64 needs { std.Unsafe } { x64_read_cr0() }
+pub fn read_cr2() -> u64 needs { std.Unsafe } { x64_read_cr2() }
+pub fn read_cr3() -> u64 needs { std.Unsafe } { x64_read_cr3() }
+pub fn read_cr4() -> u64 needs { std.Unsafe } { x64_read_cr4() }
+
+pub fn lgdt(base: u64, limit: u16) needs { std.Unsafe } { let _ = x64_lgdt(base, limit) }
+pub fn lidt(base: u64, limit: u16) needs { std.Unsafe } { let _ = x64_lidt(base, limit) }
+pub fn ltr(sel: u16) needs { std.Unsafe } { let _ = x64_ltr(sel) }
+
+pub fn in_u8(port: u16) -> u8 needs { std.Unsafe } { x64_in_u8(port) }
+pub fn out_u8(port: u16, val: u8) needs { std.Unsafe } { let _ = x64_out_u8(port, val) }
+
+/// Runs `cpuid` for `(leaf, subleaf)` and returns `(eax << 32) | ebx`.
+pub fn cpuid_eax_ebx(leaf: u32, subleaf: u32) -> u64 needs { std.Unsafe } {
+    x64_cpuid_eax_ebx(leaf, subleaf)
+}
+
+/// Runs `cpuid` for `(leaf, subleaf)` and returns `(ecx << 32) | edx`.
+pub fn cpuid_ecx_edx(leaf: u32, subleaf: u32) -> u64 needs { std.Unsafe } {
+    x64_cpuid_ecx_edx(leaf, subleaf)
+}

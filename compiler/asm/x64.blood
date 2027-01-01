@@ -784,6 +784,25 @@ priv fn in_al_dx(mut a: X64Asm) { a.bytes.push(0xEC) }
 /// `out dx, al`: write a byte to the port in `DX`.
 priv fn out_dx_al(mut a: X64Asm) { a.bytes.push(0xEE) }
 
+/// `cpuid`: CPU identification (`0F A2`); clobbers `EAX`, `EBX`, `ECX`, `EDX`.
+priv fn cpuid(mut a: X64Asm) {
+    a.bytes.push(0x0F)
+    a.bytes.push(0xA2)
+}
+
+/// `xor eax, eax` (`31 C0`): zero `RAX` in two bytes.
+priv fn xor_eax_eax(mut a: X64Asm) {
+    a.bytes.push(0x31)
+    a.bytes.push(0xC0)
+}
+
+/// `mov sreg, r16` (`8E /r`): load a segment register (ES=0, CS=1, SS=2, DS=3, FS=4, GS=5).
+priv fn mov_sreg(mut a: X64Asm, sreg: u8, src: Reg64) requires sreg <= 5u8 {
+    put_rex(mut a, false, 0, src.code())
+    a.bytes.push(0x8E)
+    a.bytes.push(0xC0 | ((sreg & 7) << 3) | (src.code() & 7))
+}
+
 /// `invlpg [mem]`: invalidate one TLB entry (`0F 01 /7`).
 priv fn invlpg_mem(mut a: X64Asm, m: Mem) {
     begin_mem(mut a, Pfx.None, false, true, 0x01, 7, m)

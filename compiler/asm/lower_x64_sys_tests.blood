@@ -1,0 +1,218 @@
+/// Bare x86-64 system-op lowering, register-allocation RBX ban, and target-refusal tests.
+namespace compiler
+
+priv fn xs_has_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 || needle.len > haystack.len { return false }
+    let limit = haystack.len - needle.len + 1
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn xs_find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 || from + needle.len > haystack.len { return .None }
+    let limit = haystack.len - needle.len + 1
+    for i in from..limit {
+        let ok = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+/// Type 0 unit, 1 u64, 2 u32, 3 u16, 4 u8.
+priv fn xs_base() -> BirModule {
+    let m = empty_module()
+    m.types.push(BirTypeNode.Unit)
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U32 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U16 })
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })
+    m
+}
+
+priv fn xs_lower_one(op: X64SystemOp) -> ObjImage fails { NativeGap } {
+    let m = xs_base()
+    let insts: Vec<BirInst> = []
+    let reg_types: Vec<u32> = []
+    let ret_reg: u32 = 0
+    match op {
+        .Cli | .Sti | .Hlt | .Ud2 | .ClearFsGs | .ReadCr0 | .ReadCr2 | .ReadCr3 | .ReadCr4 => {
+            reg_types = [1]
+            insts = [kf_inst(BirOp.X64System { dst: 0, op, a: .None, b: .None })]
+            ret_reg = 0
+        }
+        .Ltr => {
+            reg_types = [3, 1]
+            insts = [
+                kf_const(0, BirScalar.U16, 0x28),
+                kf_inst(BirOp.X64System { dst: 1, op, a: .Some(0), b: .None }),
+            ]
+            ret_reg = 1
+        }
+        .InU8 => {
+            reg_types = [3, 4]
+            insts = [
+                kf_const(0, BirScalar.U16, 0x3F8),
+                kf_inst(BirOp.X64System { dst: 1, op, a: .Some(0), b: .None }),
+            ]
+            ret_reg = 1
+        }
+        .OutU8 => {
+            reg_types = [3, 4, 1]
+            insts = [
+                kf_const(0, BirScalar.U16, 0x3F8),
+                kf_const(1, BirScalar.U8, 0x41),
+                kf_inst(BirOp.X64System { dst: 2, op, a: .Some(0), b: .Some(1) }),
+            ]
+            ret_reg = 2
+        }
+        .Lgdt | .Lidt => {
+            reg_types = [1, 3, 1]
+            insts = [
+                kf_const(0, BirScalar.U64, 0xffff_ffff_8000_1000u64),
+                kf_const(1, BirScalar.U16, 0x0027),
+                kf_inst(BirOp.X64System { dst: 2, op, a: .Some(0), b: .Some(1) }),
+            ]
+            ret_reg = 2
+        }
+        .CpuidEaxEbx | .CpuidEcxEdx => {
+            reg_types = [2, 2, 1]
+            insts = [
+                kf_const(0, BirScalar.U32, 1),
+                kf_const(1, BirScalar.U32, 0),
+                kf_inst(BirOp.X64System { dst: 2, op, a: .Some(0), b: .Some(1) }),
+            ]
+            ret_reg = 2
+        }
+    }
+    let ret_ty = reg_types[ret_reg.to_u64()]
+    let b0 = kf_block(0, move insts, BirTerminator.Return { value: ret_reg, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("sys_probe"), [], ret_ty, [], move reg_types, [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = kf_wire(move m)
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "sys_probe" }]
+    lower_kernel_x64(w.module, [0u32], syms, Option<NativeProgram>.None, LlvmTarget.X86_64None, KernelFrameMode.BareNoRedZone)?
+}
+
+test "bare x64 system intrinsics lower to exact bytes" {
+    let cases: Vec<(X64SystemOp, Vec<u8>)> = [
+        (.Cli, [0xFA]),
+        (.Sti, [0xFB]),
+        (.Hlt, [0xF4]),
+        (.Ud2, [0x0F, 0x0B]),
+        (.ClearFsGs, [0x31, 0xC0, 0x8E, 0xE0, 0x8E, 0xE8]),
+        (.ReadCr0, [0x0F, 0x20, 0xC0]),
+        (.ReadCr2, [0x0F, 0x20, 0xD0]),
+        (.ReadCr3, [0x0F, 0x20, 0xD8]),
+        (.ReadCr4, [0x0F, 0x20, 0xE0]),
+        (.Lgdt, [0x0F, 0x01, 0x14, 0x24]),
+        (.Lidt, [0x0F, 0x01, 0x1C, 0x24]),
+        (.Ltr, [0x0F, 0x00, 0xD8]),
+        (.InU8, [0xEC]),
+        (.OutU8, [0xEE]),
+        (.CpuidEaxEbx, [0x0F, 0xA2]),
+        (.CpuidEcxEdx, [0x0F, 0xA2]),
+    ]
+    for (op, needle) in cases {
+        let img = xs_lower_one(op) catch { _ => { assert false; return } }
+        let code = img.text.view_of()
+        assert xs_has_bytes(code, needle.view_of())
+        assert !xs_has_bytes(code, [0x0Fu8, 0x22u8])
+        assert !kf_has_sse(code)
+        assert !kf_has_negative_rsp(code)
+    }
+}
+
+test "bare x64 cpuid preserves a live RBX and uses no red zone" {
+    let m = xs_base()
+    // Hot local slot 0 loaded/stored across cpuid_eax_ebx so slot promotion runs.
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 42),
+        kf_store(0, 0),
+        kf_load(1, 0),
+        kf_load(2, 0),
+        kf_const(3, BirScalar.U32, 1),
+        kf_const(4, BirScalar.U32, 0),
+        kf_inst(BirOp.X64System { dst: 5, op: .CpuidEaxEbx, a: .Some(3), b: .Some(4) }),
+        kf_load(6, 0),
+        kf_inst(BirOp.Binary { dst: 7, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 5, rhs: 6 }),
+        kf_inst(BirOp.Binary { dst: 8, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 7, rhs: 1 }),
+        kf_inst(BirOp.Binary { dst: 9, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 8, rhs: 2 }),
+    ], BirTerminator.Return { value: 9, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("cpuid_live_rbx"), [], 1, [kf_slot(0, "hot", 1, BirSlotKind.Local)], [1, 1, 1, 2, 2, 1, 1, 1, 1, 1], [b0])
+    let indirect: Vec<bool> = [false]
+    let plan = native_slot_plan(m, f, indirect, false, true)
+    // Bit 0 is RBX on x86-64; cpuid must ban RBX from slot promotion.
+    assert (plan.callee_gp & 1u16) == 0u16
+    assert plan.slots.len() > 0 && !(plan.slots[0] is NativeSlotLoc.Gp(0))
+    // Forging a plan that promotes slot 0 into RBX (lane 0) must be rejected by check_slot_plan.
+    let bad_plan = NativeSlotPlan { slots: [NativeSlotLoc.Gp(0)], callee_gp: 1u16, callee_fp: 0u16 }
+    let bad_frame = NativeFrame { homes: NativeHomes {}, indirect: [false], callee_gp: 1u16, callee_fp: 0u16 }
+    assert check_slot_plan(m, f, indirect, false, bad_frame, bad_plan, true) is .Some(.ForbiddenMask)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = kf_wire(move m)
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "cpuid_live_rbx" }]
+    let img = lower_kernel_x64(w.module, [0u32], syms, Option<NativeProgram>.None, LlvmTarget.X86_64None, KernelFrameMode.BareNoRedZone) catch { _ => { assert false; return } }
+    let code = img.text.view_of()
+    // sub $16, %rsp (48 83 EC 10); mov %rbx, (%rsp) (48 89 1C 24); cpuid (0F A2);
+    // mov (%rsp), %rbx (48 8B 1C 24); add $16, %rsp (48 83 C4 10)
+    let p_sub = xs_find_bytes(code, [0x48u8, 0x83u8, 0xECu8, 0x10u8], 0)
+    assert p_sub is .Some
+    let p_save = xs_find_bytes(code, [0x48u8, 0x89u8, 0x1Cu8, 0x24u8], p_sub ?? 0)
+    assert p_save is .Some
+    let p_cpuid = xs_find_bytes(code, [0x0Fu8, 0xA2u8], p_save ?? 0)
+    assert p_cpuid is .Some
+    let p_rest = xs_find_bytes(code, [0x48u8, 0x8Bu8, 0x1Cu8, 0x24u8], p_cpuid ?? 0)
+    assert p_rest is .Some
+    let p_add = xs_find_bytes(code, [0x48u8, 0x83u8, 0xC4u8, 0x10u8], p_rest ?? 0)
+    assert p_add is .Some
+    assert !kf_has_sse(code)
+    assert !kf_has_negative_rsp(code)
+}
+
+test "bare x64 lgdt and lidt build a balanced 16-byte stack descriptor without red zone" {
+    for (op, insn) in [
+        (X64SystemOp.Lgdt, [0x0Fu8, 0x01u8, 0x14u8, 0x24u8]),
+        (X64SystemOp.Lidt, [0x0Fu8, 0x01u8, 0x1Cu8, 0x24u8]),
+    ] {
+        let img = xs_lower_one(op) catch { _ => { assert false; return } }
+        let code = img.text.view_of()
+        let p_sub = xs_find_bytes(code, [0x48u8, 0x83u8, 0xECu8, 0x10u8], 0)
+        assert p_sub is .Some
+        let p_op = xs_find_bytes(code, insn, p_sub ?? 0)
+        assert p_op is .Some
+        let p_add = xs_find_bytes(code, [0x48u8, 0x83u8, 0xC4u8, 0x10u8], p_op ?? 0)
+        assert p_add is .Some
+        assert !kf_has_sse(code)
+        assert !kf_has_negative_rsp(code)
+    }
+}
+
+test "x86_64 system ops are refused outside direct bare mode" {
+    let m = xs_base()
+    let b0 = kf_block(0, [
+        kf_inst(BirOp.X64System { dst: 0, op: .Cli, a: .None, b: .None }),
+    ], BirTerminator.Return { value: 0, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("sys_refuse"), [], 1, [], [1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = kf_wire(move m)
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "sys_refuse" }]
+    let hosted_gap = try {
+        let _ = lower_kernel_x64(w.module.clone(), [0u32], syms.clone(), Option<NativeProgram>.None, LlvmTarget.X86_64Linux, KernelFrameMode.Hosted)?
+        Option<NativeGap>.None
+    } catch { g => .Some(g) }
+    assert hosted_gap is .Some(.Op(.X64SystemBareOnly))
+    let arm_gap = try {
+        let _ = lower_kernel_x64(w.module, [0u32], syms, Option<NativeProgram>.None, LlvmTarget.Aarch64Linux, KernelFrameMode.Hosted)?
+        Option<NativeGap>.None
+    } catch { g => .Some(g) }
+    assert arm_gap is .Some(.Op(.X64SystemBareOnly)) || arm_gap is .Some(.Target)
+}

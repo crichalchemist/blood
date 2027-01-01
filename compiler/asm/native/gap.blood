@@ -8,7 +8,8 @@ pub enum NativeOpGap {
     FloatToIntCast, Fork, HostIo, IntBinary, IntCast, IntClmul, CompressBits, ExpandBits, Crc32cRawU64,
     IntFloatNeg, IntToFloatCast, MonotonicNs, NoTlsProvider,
     PerfCounter, QuoteDef, RecursiveFieldRuntime, RtFreeGuarded, RtTrap, SiteHere, StrConcat, StrFromChar,
-    BufPushWithinCap, StrFromUtf8Unchecked, StrPush, StrSlice, TestCheckRuntime, VolatileLoad, VolatileStore, VolatileZero, WallNs
+    BufPushWithinCap, StrFromUtf8Unchecked, StrPush, StrSlice, TestCheckRuntime, VolatileLoad, VolatileStore, VolatileZero, WallNs,
+    X64SystemBareOnly
 }
 
 @derive(Copy, Eq)
@@ -16,7 +17,7 @@ pub enum NativeInstGap {
     UnboundLabel, BranchOutOfRange, MissingEntryBlock, AtomicWidth, CopySize, InvalidCarryPair, InvalidCmpXchgPair, LaneArgs,
     LaneDotOperandShape, LaneDotResultShape, LaneMaddOperandShape, LaneMaddResultShape, LaneOp,
     LanePlace, LaneResult, LaneStoreResult, LaneWidenOperandShape, LaneWidenResultShape,
-    MissingCast, MissingWaitValue, NonFloatMath, OwnerStoreSize, TestCheckScan,
+    MissingCast, MissingWaitValue, MissingX64SystemOperand, NonFloatMath, OwnerStoreSize, TestCheckScan,
     Elf64WriteRefused
 }
 
@@ -114,6 +115,7 @@ pub fn NativeOpGap.text(r: NativeOpGap) -> str {
         .VolatileStore => "VolatileStore"
         .VolatileZero => "VolatileZero"
         .WallNs => "WallNs"
+        .X64SystemBareOnly => "x86-64 system intrinsic requires direct bare-x64 backend"
     }
 }
 
@@ -139,6 +141,7 @@ pub fn NativeInstGap.text(r: NativeInstGap) -> str {
         .LaneWidenResultShape => "lane widen result shape"
         .MissingCast => "missing cast"
         .MissingWaitValue => "missing wait value"
+        .MissingX64SystemOperand => "missing x64 system operand"
         .NonFloatMath => "non-float math"
         .OwnerStoreSize => "owner store size"
         .TestCheckScan => "TestCheck scan"

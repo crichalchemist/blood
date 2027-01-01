@@ -209,7 +209,7 @@ priv fn slot_scan_op(
         | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
         | .RtAlloc | .RtFree | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64
         | .RtStateGet | .RtStateSet | .RtTrap | .RtStrParts | .RtStrFromParts | .AtomicFence
-        | .CellLoad | .CellStore | .VolatileLoad | .VolatileStore | .Park | .BufIntoStr | .RtJobParts | .RtBufFromParts
+        | .CellLoad | .CellStore | .VolatileLoad | .VolatileStore | .X64System | .Park | .BufIntoStr | .RtJobParts | .RtBufFromParts
         | .TypeSize | .RtCellAddr | .CurrentTid | .TargetOs | .RtSlicePtr | .Crc32Ieee
         | .RtFreeGuarded | .CarryArith | .CpuHas | .Fork => ()
     }
@@ -362,7 +362,8 @@ priv fn native_slot_plan(
             }
         }
     }
-    let (gp_allowed, fp_allowed) = native_callee_masks(x86)
+    let (gp_base, fp_allowed) = native_callee_masks(x86)
+    let gp_allowed = if x86 && slot_has_cpuid(f) { gp_base & 0xfffeu16 } else { gp_base }
     let gp_cands: Vec<(u64, u64)> = []
     let fp_cands: Vec<(u64, u64)> = []
     for s in 0..ns {
@@ -380,6 +381,16 @@ priv fn native_slot_plan(
     let callee_gp = slot_assign_bank(gp_cands, gp_allowed, false, mut slots)
     let callee_fp = slot_assign_bank(fp_cands, fp_allowed, true, mut slots)
     NativeSlotPlan { slots, callee_gp, callee_fp }
+}
+
+/// Whether `f` executes `cpuid`, which clobbers `RBX` (x86-64 callee-saved lane bit 0).
+priv fn slot_has_cpuid(f: BirFunction) -> bool {
+    for bi in 0..f.blocks.len() {
+        for inst in f.blocks[bi].insts {
+            if inst.op is .X64System { op: .CpuidEaxEbx | .CpuidEcxEdx, .. } { return true }
+        }
+    }
+    false
 }
 
 /// Clears all five scratch operand vectors in place while retaining capacity.
@@ -414,7 +425,8 @@ priv fn check_slot_plan(
     } else if plan.slots.len() != ns {
         return .Some(.LenMismatch)
     }
-    let (gp_allowed, fp_allowed) = native_callee_masks(x86)
+    let (gp_base, fp_allowed) = native_callee_masks(x86)
+    let gp_allowed = if x86 && slot_has_cpuid(f) { gp_base & 0xfffeu16 } else { gp_base }
     let gp_bad = 0xffffu16 ^ gp_allowed
     let fp_bad = 0xffffu16 ^ fp_allowed
     if (plan.callee_gp & gp_bad) != 0u16 || (plan.callee_fp & fp_bad) != 0u16

@@ -90,7 +90,7 @@ priv fn legacy_bir_op_operands(op: compiler.BirOp) -> Vec<compiler.OpOperand> {
         | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded | .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtAtomicAddI64 | .RtStateGet | .RtStateSet | .RtTrap | .RtStrParts | .RtJobParts
         | .RtStrFromParts | .AtomicFence | .CellLoad | .CellStore | .Park | .BufIntoStr
-        | .CurrentTid | .TargetOs | .CpuHas | .RtSlicePtr | .Crc32Ieee | .VolatileLoad | .VolatileStore => ()
+        | .CurrentTid | .TargetOs | .CpuHas | .RtSlicePtr | .Crc32Ieee | .VolatileLoad | .VolatileStore | .X64System => ()
         .Fork { step } => match step {
             .Open { payload_ty, cleanup, .. } | .Publish { payload_ty, cleanup, .. } => {
                 out.push(.Type(payload_ty))
@@ -343,6 +343,12 @@ priv fn legacy_map_ids(bir_op: compiler.BirOp, maps: compiler.BirIdMap) -> compi
         .VolatileLoad { dst, addr, width } => .VolatileLoad { dst: compiler.mapped_id(maps.regs, dst), addr: compiler.mapped_id(maps.regs, addr), width }
         .VolatileStore { addr, val, width } => .VolatileStore { addr: compiler.mapped_id(maps.regs, addr), val: compiler.mapped_id(maps.regs, val), width }
         .Fork { step } => .Fork { step: legacy_mapped_fork(maps, step) }
+        .X64System { dst, op: sys, a, b } => .X64System {
+            dst: compiler.mapped_id(maps.regs, dst),
+            op: sys,
+            a: compiler.mapped_optional_id(maps.regs, a),
+            b: compiler.mapped_optional_id(maps.regs, b),
+        }
     }
 }
 
@@ -579,6 +585,9 @@ priv fn all_bir_op_fixtures() -> Vec<compiler.BirOp> {
         .VolatileStore { addr: 2, val: 3, width: .U16 },
         .Fork { step: .Open { dst: 1, payload_ty: 2, token: 3, cleanup: .Some(4) } },
         .Fork { step: .Open { dst: 1, payload_ty: 2, token: 3, cleanup: .None } },
+        .X64System { dst: 1, op: .Cli, a: .None, b: .None },
+        .X64System { dst: 1, op: .InU8, a: .Some(2), b: .None },
+        .X64System { dst: 1, op: .CpuidEaxEbx, a: .Some(2), b: .Some(3) },
         .Fork { step: .Seal { dst: 1, payload_ty: 2, raw_task: 3, ticket: 4 } },
         .Fork { step: .ReadToken { dst: 1, cell: 2 } },
         .Fork { step: .Publish {

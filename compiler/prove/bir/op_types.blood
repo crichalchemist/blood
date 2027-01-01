@@ -695,6 +695,38 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
             rt_u64_regs(m, regs, [addr], .StoreType)?
             req_rule(mmio_width_holds(m.types[reg_ty_idx(m, regs, val, .StoreType)?], width), .StoreType)?
         }
+        .X64System { dst, op: sys, a, b } => {
+            let want_dst = if sys is .InU8 { compiler.BirScalar.U8 } else { compiler.BirScalar.U64 }
+            req_rule(reg_scalar(m, regs, dst, want_dst, .LoadType)?, .LoadType)?
+            match sys {
+                .Cli | .Sti | .Hlt | .Ud2 | .ClearFsGs | .ReadCr0 | .ReadCr2 | .ReadCr3 | .ReadCr4 => {
+                    req_rule(a is .None && b is .None, .LoadType)?
+                }
+                .Lgdt | .Lidt => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    let .Some(br) = b else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(reg_scalar(m, regs, ar, .U64, .LoadType)?, .LoadType)?
+                    req_rule(reg_scalar(m, regs, br, .U16, .LoadType)?, .LoadType)?
+                }
+                .Ltr | .InU8 => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(b is .None, .LoadType)?
+                    req_rule(reg_scalar(m, regs, ar, .U16, .LoadType)?, .LoadType)?
+                }
+                .OutU8 => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    let .Some(br) = b else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(reg_scalar(m, regs, ar, .U16, .LoadType)?, .LoadType)?
+                    req_rule(reg_scalar(m, regs, br, .U8, .LoadType)?, .LoadType)?
+                }
+                .CpuidEaxEbx | .CpuidEcxEdx => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    let .Some(br) = b else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(reg_scalar(m, regs, ar, .U32, .LoadType)?, .LoadType)?
+                    req_rule(reg_scalar(m, regs, br, .U32, .LoadType)?, .LoadType)?
+                }
+            }
+        }
         .Fork { step } => verify_fork_op_types(m, f, step, abi, call_headers)?
         // A wait parks on the `u32` it expects to see change; only a wake may omit it.
         compiler.BirOp.Park { op: park, addr, expected } => {

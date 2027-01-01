@@ -335,6 +335,19 @@ test "VolatileLoad and VolatileStore append after BufPushWithinCap on the same w
     assert map_ids(store, maps) is .VolatileStore { addr: 11, val: 12, width: .U16 }
 }
 
+test "X64System appends after Fork on the same wire with optional read registers and no place" {
+    let sys0 = BirOp.X64System { dst: 1, op: .Cli, a: .None, b: .None }
+    let sys2 = BirOp.X64System { dst: 1, op: .Lgdt, a: .Some(2), b: .Some(0) }
+    let prev = BirOp.Fork { step: .ReadToken { dst: 0, cell: 0 } }
+    assert bir_op_tag(sys0) == bir_op_tag(prev) + 1
+    assert bir_op_name(sys0) == "X64System"
+    assert bir_op_family(sys0) is .Inst
+    assert !any_op_place(sys2, { _p, _a => true })
+    let maps = BirIdMap { regs: [10, 11, 12], defs: [], slots: [], types: [] }
+    assert map_ids(sys0, maps) is .X64System { dst: 11, op: .Cli, a: .None, b: .None }
+    assert map_ids(sys2, maps) is .X64System { dst: 11, op: .Lgdt, a: .Some(12), b: .Some(10) }
+}
+
 test "LayoutQuery.FieldOffset preserves Size/Align wire bytes, round-trips, and leaves field index unremapped" {
     assert WIRE_VERSION == 33
     let sz_b = std.buf.new<u8>()
