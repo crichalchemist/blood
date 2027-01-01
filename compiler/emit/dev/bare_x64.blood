@@ -15,7 +15,7 @@ priv fn bare_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EmitFault }
     }
 }
 
-priv fn bare_lower_unit(move raw: compiler.UnitInput, owner: str, mut seen: Set<str>) -> compiler.ObjImage fails { EmitFault } {
+priv fn bare_lower_unit(move raw: compiler.UnitInput, owner: str, mut pool: GluePool, mut seen: Set<str>) -> compiler.ObjImage fails { EmitFault } {
     if raw.function.counted is .None { fail EmitFault.BodyGap { item: owner.clone(), reason: "missing solved ownership" } }
     let verified = try {
         emit_direct_verify_unit(move raw)?
@@ -35,9 +35,32 @@ priv fn bare_lower_unit(move raw: compiler.UnitInput, owner: str, mut seen: Set<
         DevGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason }
     }
     if rows.len() != 0u64 {
-        fail EmitFault.BodyGap { item: owner.clone(), reason: "bare direct lowering emitted LLVM glue" }
+        let assembly = compiler.ShardAssembly {}
+        try {
+            for row in rows { compiler.shard_add_row(mut assembly, row)? }
+        } catch {
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: owner.clone(), reason }
+        }
+        let (defs, support) = emit_extract_shard_glue_all(mut assembly)
+        emit_record_glue_pool(mut pool, defs, support)?
     }
     img
+}
+
+priv fn bare_enqueue_idx(idx: u64, mut queued: Vec<bool>, mut work: Vec<u64>) {
+    if idx < queued.len() && !queued[idx] {
+        queued[idx] = true
+        work.push(idx)
+    }
+}
+
+priv fn bare_unquote_sym(raw: str) -> str {
+    let s = if raw.starts_with("@") { raw[1..raw.len].clone() } else { raw.clone() }
+    if s.len >= 2u64 && s.starts_with("\"") && s.ends_with("\"") {
+        s[1..(s.len - 1u64)].clone()
+    } else {
+        s
+    }
 }
 
 /// Lower, compile, and link one normal bare executable without the hosted JIT/provider path.
@@ -55,17 +78,144 @@ pub fn emit_bare_x64(
     } catch {
         _ => fail EmitFault.BodyGap { item: "query", reason: "unavailable settled units" }
     }
+    let prog = (try cs.closed(product)).ok() ?? fail EmitFault.BodyGap { item: "query", reason: "unavailable cold program" }
+    if prog.const_trap is .Trapped {
+        fail EmitFault.BodyGap { item: "consts", reason: "trapping const requires runtime prelude" }
+    }
     let objs_fd = emit_ensure_real_dir(opts.objs_dir)?
     std.os.DirFd.close_quiet(move objs_fd)
-    let seen = Set.new<str>()
+
     let objects: Vec<str> = []
-    for i in 0..inputs.len() {
+    let const_reloc_syms: Vec<str> = []
+    let (const_rows, _, _) = emit_build_const_shards(prog, emitter, opts.jobs)?
+    if const_rows.len() != 0u64 {
+        let const_img = compiler.ObjImage { target: .X86_64, text: [], rodata: [], symbols: [], relocs: [] }
+        let buckets = const_rows.keys()
+        buckets.sort()
+        for bucket in buckets {
+            let rows = const_rows.get_view(bucket) ?? fail EmitFault.BodyGap { item: "consts", reason: "missing constant shard" }
+            for ri in 0..rows.len() {
+                let blobs = match compiler.x64_const_unit_blobs(rows[ri]) {
+                    .Ok(items) => items
+                    .Err(why) => fail EmitFault.BodyGap { item: "consts", reason: why }
+                }
+                try {
+                    compiler.const_rodata_append(mut const_img, blobs)?
+                } catch {
+                    _ => fail EmitFault.BodyGap { item: "consts", reason: "rodata layout failed" }
+                }
+            }
+        }
+        for r in const_img.relocs { const_reloc_syms.push(r.symbol.clone()) }
+        if const_img.symbols.len() != 0u64 {
+            let obj = try {
+                compiler.elf64_object(const_img)?
+            } catch {
+                _ => fail EmitFault.BodyGap { item: "consts", reason: "the ELF64 writer refused the const image" }
+            }
+            let out = "${opts.objs_dir}/bare-consts.o"
+            bare_write(out, obj)?
+            objects.push(out)
+        }
+    }
+
+    // Index all selected units by UnitId and linker symbol so bare lowering only lowers
+    // program roots, exports, native callbacks, and their transitive callees/glue helpers —
+    // never uncalled host runtime roots (such as `std.rt.print_f64` or `std.rt.arg_at`).
+    let n = inputs.len()
+    let by_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    let by_sym = Map.with_capacity<str, u64>(n * 2u64)
+    for i in 0..n {
+        by_id.insert(link.units[i].id, i)
+        let sym = compiler.sym_ident(compiler.unit_sym_text(inputs[i].self_sym.fn_sym))
+        by_sym.insert(sym, i)
+        by_sym.insert(inputs[i].self_sym.unit_name.clone(), i)
+        if inputs[i].function.export_name is .Some(en) {
+            by_sym.insert(en.clone(), i)
+        }
+    }
+    let queued = Vec.filled<bool>(n, false)
+    let work: Vec<u64> = []
+    match prog.entry {
+        .Main { entry_unit, .. } => {
+            if entry_unit < prog.units.len() {
+                if by_id.get_cloned(prog.units[entry_unit].id) is .Some(idx) {
+                    bare_enqueue_idx(idx, mut queued, mut work)
+                }
+            }
+        }
+        .Exports { exports } => {
+            for e in exports {
+                if by_id.get_cloned(e.unit_id) is .Some(idx) {
+                    bare_enqueue_idx(idx, mut queued, mut work)
+                }
+            }
+        }
+        .Tests { cases, dispatch_unit } => {
+            if dispatch_unit < prog.units.len() {
+                if by_id.get_cloned(prog.units[dispatch_unit].id) is .Some(idx) {
+                    bare_enqueue_idx(idx, mut queued, mut work)
+                }
+            }
+            for c in cases {
+                if by_id.get_cloned(c.unit_id) is .Some(idx) {
+                    bare_enqueue_idx(idx, mut queued, mut work)
+                }
+            }
+        }
+    }
+    for uid in link.native_roots {
+        if by_id.get_cloned(uid) is .Some(idx) { bare_enqueue_idx(idx, mut queued, mut work) }
+    }
+    for uid in prog.native_roots {
+        if by_id.get_cloned(uid) is .Some(idx) { bare_enqueue_idx(idx, mut queued, mut work) }
+    }
+    for i in 0..n {
+        if inputs[i].function.export_name is .Some(_) { bare_enqueue_idx(i, mut queued, mut work) }
+    }
+    for sym in const_reloc_syms {
+        if by_sym.get_cloned(sym) is .Some(idx) { bare_enqueue_idx(idx, mut queued, mut work) }
+    }
+    if work.len() == 0u64 {
+        for i in 0..n { bare_enqueue_idx(i, mut queued, mut work) }
+    }
+
+    let seen = Set.new<str>()
+    let pool = GluePool {}
+    let bridge_names = Map.new<u64, str>()
+    while work.len() > 0u64 {
+        let i = work.pop() ?? break
         let uin = inputs[i].clone()
         if uin.target != link.request.target || !(uin.rt_mode is .Program) {
             fail EmitFault.BodyGap { item: link.units[i].owner.clone(), reason: "incompatible selected unit" }
         }
         uin.source = sources.get_cloned(link.units[i].id)
-        let img = bare_lower_unit(move uin, link.units[i].owner.clone(), mut seen)?
+        for c in uin.callees {
+            let csym = compiler.sym_ident(compiler.unit_sym_text(c.syms.fn_sym))
+            if by_sym.get_cloned(csym) is .Some(ci) { bare_enqueue_idx(ci, mut queued, mut work) }
+        }
+        for l in uin.leaves {
+            if by_sym.get_cloned(l.sym) is .Some(li) { bare_enqueue_idx(li, mut queued, mut work) }
+        }
+        let img = bare_lower_unit(move uin, link.units[i].owner.clone(), mut pool, mut seen)?
+        for r in img.relocs {
+            if by_sym.get_cloned(r.symbol) is .Some(ri) { bare_enqueue_idx(ri, mut queued, mut work) }
+            if r.symbol.starts_with("blood_dev_") && r.symbol.len > 10u64 {
+                let rt_name = "std.rt.${r.symbol[10..r.symbol.len]}"
+                let hi_opt: Option<u64> = match prog.rt_by_name.lookup(rt_name) {
+                    .Some(uid) => by_id.get_cloned(uid)
+                    .None => by_sym.get_cloned(rt_name)
+                }
+                if hi_opt is .Some(hi) {
+                    bare_enqueue_idx(hi, mut queued, mut work)
+                    bridge_names.insert(hi, rt_name)
+                }
+            }
+        }
+        for dk in pool.decls.keys_view() {
+            let clean = bare_unquote_sym(dk)
+            if by_sym.get_cloned(clean) is .Some(di) { bare_enqueue_idx(di, mut queued, mut work) }
+        }
         let obj = try {
             compiler.elf64_object(img)?
         } catch {
@@ -89,6 +239,45 @@ pub fn emit_bare_x64(
         c_sources: opts.link.c_sources.clone(),
     }
     native_spec.c_sources.push(runtime_ll.clone())
+    if bridge_names.len() != 0u64 {
+        let sorted_bi = bridge_names.keys_view().to_vec()
+        sorted_bi.sort()
+        let bridges = blood.dev.Bridges {}
+        compiler.push_target_header(mut bridges.ir, .X86_64None, link.request.target)
+        bridges.ir.push("\n")
+        compiler.push_cstr_global(mut bridges.ir, "@.dev_origin", "<std.rt>")
+        for hi in sorted_bi {
+            let rt_name = bridge_names.get_cloned(hi) ?? continue
+            let h_uin = inputs[hi].clone()
+            let m = compiler.unit_input_module(h_uin, h_uin.function)
+            let memo = compiler.abi_memo_at(m, .B64)
+            let h = try {
+                blood.dev.solved_helper(m, mut memo, h_uin.function, rt_name, h_uin.self_sym.fn_sym, compiler.checks_requires(h_uin.function))?
+            } catch {
+                e => fail EmitFault.BodyGap { item: rt_name.clone(), reason: blood.dev.fault_text(e) }
+            }
+            try {
+                blood.dev.helper_bridge(mut bridges, h)?
+            } catch {
+                e => fail EmitFault.BodyGap { item: rt_name.clone(), reason: blood.dev.fault_text(e) }
+            }
+        }
+        let bridge_ir = std.text.join(bridges.ir.split(") {\nentry:"), ") #0 {\nentry:")
+        compiler.push_bare_x64_module_flags(mut bridge_ir, .X86_64None)
+        bridge_ir.push("\n${compiler.unit_attrs_for(compiler.UnitUnwind.None, .X86_64None, compiler.TargetCpuAttrs {})}")
+        let bridge_ll = "${opts.objs_dir}/bare-bridges.ll"
+        bare_write(bridge_ll, std.bytes.of_str(bridge_ir))?
+        native_spec.c_sources.push(bridge_ll)
+    }
+    if pool.defs.len() != 0u64 {
+        let glue_mods: Vec<str> = []
+        let _ = dev_render_glue(mut glue_mods, move pool, link.request.target, emitter)?
+        for gi in 0..glue_mods.len() {
+            let glue_ll = "${opts.objs_dir}/bare-glue-${gi}.ll"
+            bare_write(glue_ll, std.bytes.of_str(glue_mods[gi]))?
+            native_spec.c_sources.push(glue_ll)
+        }
+    }
     let target = try {
         blood.drive_core.Target.parse(link.request.target)?
     } catch {
@@ -99,41 +288,8 @@ pub fn emit_bare_x64(
     let (native_inputs, _) = try {
         link_inputs_native(native_spec, .Dev, target, opts.objs_dir, opts.cc_path, cc, mut disk)?
     } catch {
+        NativeFault.Cc { stderr, .. } => fail EmitFault.BodyGap { item: "native c_sources", reason: "freestanding compile failed: $stderr" }
         _ => fail EmitFault.BodyGap { item: "native c_sources", reason: "freestanding compile failed" }
-    }
-    let prog = (try cs.closed(product)).ok() ?? fail EmitFault.BodyGap { item: "query", reason: "unavailable cold program" }
-    if prog.const_trap is .Trapped {
-        fail EmitFault.BodyGap { item: "consts", reason: "trapping const requires runtime prelude" }
-    }
-    let (const_rows, _, _) = emit_build_const_shards(prog, emitter, opts.jobs)?
-    if const_rows.len() != 0u64 {
-        let const_img = compiler.ObjImage { target: .X86_64, text: [], rodata: [], symbols: [], relocs: [] }
-        let buckets = const_rows.keys()
-        buckets.sort()
-        for bucket in buckets {
-            let rows = const_rows.get_view(bucket) ?? fail EmitFault.BodyGap { item: "consts", reason: "missing constant shard" }
-            for ri in 0..rows.len() {
-                let blobs = match compiler.x64_const_unit_blobs(rows[ri]) {
-                    .Ok(items) => items
-                    .Err(why) => fail EmitFault.BodyGap { item: "consts", reason: why }
-                }
-                try {
-                    compiler.const_rodata_append(mut const_img, blobs)?
-                } catch {
-                    _ => fail EmitFault.BodyGap { item: "consts", reason: "rodata layout failed" }
-                }
-            }
-        }
-        if const_img.symbols.len() != 0u64 {
-            let obj = try {
-                compiler.elf64_object(const_img)?
-            } catch {
-                _ => fail EmitFault.BodyGap { item: "consts", reason: "the ELF64 writer refused the const image" }
-            }
-            let out = "${opts.objs_dir}/bare-consts.o"
-            bare_write(out, obj)?
-            objects.push(out)
-        }
     }
     let plan = blood.drive_core.LinkPlan {
         objects,
@@ -145,6 +301,7 @@ pub fn emit_bare_x64(
     let _ = try {
         blood.drive_core.link_objects_with(plan, native_inputs, opts.cc_path)?
     } catch {
+        blood.drive_core.LinkFault.Cc { stderr, .. } => fail EmitFault.BodyGap { item: path.clone(), reason: "bare x86_64 link failed: $stderr" }
         _ => fail EmitFault.BodyGap { item: path.clone(), reason: "bare x86_64 link failed" }
     }
     let linked = bare_read(path)?

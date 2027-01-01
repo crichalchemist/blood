@@ -124,3 +124,27 @@ test "emit_bare_x64_rt_ir exposes direct-backend budget counter getters and coun
         assert body[0].contains("@__blood_heap_bytes,")
     }
 }
+
+test "emit_bare_x64_rt_ir dispatches rt_state_get and rt_state_set to plain globals" {
+    provide { std.os.Libc } {
+        let ir = fx_input(RtMode.Program).emit_bare_x64_rt_ir()?
+        let get_parts = ir.split("define hidden i64 @__blood_rt_state_get(i8 %slot) #0 {")
+        assert get_parts.len() == 2u64
+        let get_body = get_parts[1].split("\n}\n")[0]
+        assert get_body.contains("switch i8 %slot")
+        assert get_body.contains("@__blood_heap_deadline")
+        assert get_body.contains("@__blood_heap_allocs")
+        assert get_body.contains("@__blood_copy_deadline")
+        assert get_body.contains("@__blood_arena_wm")
+        assert !get_body.contains("@llvm.threadlocal.address")
+        let set_parts = ir.split("define hidden void @__blood_rt_state_set(i8 %slot, i64 %value) #0 {")
+        assert set_parts.len() == 2u64
+        let set_body = set_parts[1].split("\n}\n")[0]
+        assert set_body.contains("switch i8 %slot")
+        assert set_body.contains("@__blood_heap_deadline")
+        assert set_body.contains("@__blood_heap_allocs")
+        assert set_body.contains("@__blood_copy_deadline")
+        assert set_body.contains("@__blood_arena_wm")
+        assert !set_body.contains("@llvm.threadlocal.address")
+    }
+}

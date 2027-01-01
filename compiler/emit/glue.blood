@@ -584,6 +584,9 @@ priv fn emit_assemble_one_glue_shard(gb: u32, defs: Vec<compiler.IrGlueDef>, sup
                 compiler.shard_add_row(mut assembly, compiler.named_row(ak, move row))?
             }
         }
+        if compiler.target_from_triple(target) is Option.Some(lt) {
+            compiler.shard_add_bare_x64_codemodel_flag(mut assembly, lt)?
+        }
         compiler.shard_finish(assembly, compiler.ShardConfig { target: target.clone() })?
     } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }

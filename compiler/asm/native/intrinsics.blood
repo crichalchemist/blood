@@ -154,7 +154,7 @@ fn NativeCode.compare_exchange(mut c: NativeCode, b: NativeBody, dst: u32, targe
     c.write(.Fp, b.reg(dst), .Acc, n)
 }
 fn NativeCode.singleton(mut c: NativeCode, b: NativeBody, dst: u32, kind: RtSingleton) fails { NativeGap } {
-    if !b.dev || b.bare { fail NativeGap.Op(.NoTlsProvider) }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
     let name = match kind { .Tid => "tls_tid", .Root => "rt_root", .Tls => "rt_tls" }
     c.call_sym("blood_dev_${name}_address")
     c.result_to(b, dst)?
@@ -163,7 +163,7 @@ fn NativeCode.singleton(mut c: NativeCode, b: NativeBody, dst: u32, kind: RtSing
 /// `TLS_MASK_DEPTH_MASK`, preserving upper bits including bit 63 pending), storing the prior 32-bit
 /// depth into `dst`.
 fn NativeCode.unwind_begin(mut c: NativeCode, b: NativeBody, dst: u32) fails { NativeGap } {
-    if !b.dev || b.bare { fail NativeGap.Op(.NoTlsProvider) }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
     let off = std.rt.TLS_MASK_DEPTH.to_i32()
     c.call_sym("blood_dev_rt_tls_address")
     c.mov(.Ptr, c.result())
@@ -187,7 +187,7 @@ fn NativeCode.unwind_begin(mut c: NativeCode, b: NativeBody, dst: u32) fails { N
 /// Restores the low-32-bit interrupt-mask depth in `TLS_MASK_DEPTH` from `prev` (zero-extended,
 /// never sign-extended from `i32`) while preserving upper bits including bit 63 pending.
 fn NativeCode.unwind_end(mut c: NativeCode, b: NativeBody, prev: u32) fails { NativeGap } {
-    if !b.dev || b.bare { fail NativeGap.Op(.NoTlsProvider) }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
     let off = std.rt.TLS_MASK_DEPTH.to_i32()
     c.get(b, .Acc, prev)?
     c.mask(.Acc, std.rt.TLS_MASK_DEPTH_MASK)
@@ -211,7 +211,7 @@ fn NativeCode.interrupt_take(mut c: NativeCode, b: NativeBody, dst: u32) fails {
         c.put(b, dst, .Acc)?
         return
     }
-    if !b.dev || b.bare { fail NativeGap.Op(.NoTlsProvider) }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
     let off = std.rt.TLS_CONT_STATE.to_i32()
     c.call_sym("blood_dev_rt_tls_address")
     c.mov(.Ptr, c.result())
@@ -230,7 +230,7 @@ fn NativeCode.interrupt_take(mut c: NativeCode, b: NativeBody, dst: u32) fails {
 /// Marks the current fiber interrupted in TLS_CONT_STATE.
 fn NativeCode.interrupt_set(mut c: NativeCode, b: NativeBody) fails { NativeGap } {
     if b.f.signal_safe { return }
-    if !b.dev || b.bare { fail NativeGap.Op(.NoTlsProvider) }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
     let off = std.rt.TLS_CONT_STATE.to_i32()
     c.call_sym("blood_dev_rt_tls_address")
     c.mov(.Ptr, c.result())

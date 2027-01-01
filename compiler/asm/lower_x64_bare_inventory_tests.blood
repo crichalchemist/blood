@@ -158,15 +158,16 @@ test "bare inventory: checked division traps call plain __blood_trap_ symbols" {
     assert trapped
 }
 
-test "bare inventory: TLS singletons and host clocks fail closed with named gaps" {
+test "bare inventory: single-core runtime cells use plain static getters and host clocks fail closed" {
     let m = kf_base()
     let b0 = kf_block(0, [
         kf_inst(BirOp.CurrentTid { dst: 0 }),
     ], BirTerminator.Return { value: 0, origin: Option<u32>.None })
     let f = kf_fn(0, Option.Some("kernel_entry"), [], 1, [], [1], [b0])
     m.functions.push(BirFunctionEntry { def: 0, function: f })
-    let .Err(gap) = (try inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])) else { assert false; return }
-    assert gap is .Op(.NoTlsProvider)
+    let img = inv_lower(m, [AsmSymbol { def: 0, symbol: "kernel_entry" }])?
+    inv_assert_plain(img)
+    assert inv_has_reloc(img, "blood_dev_tls_tid_address", RelocKind.Plt32)
     let m2 = kf_base()
     let c0 = kf_block(0, [
         kf_inst(BirOp.MonotonicNs { dst: 0 }),

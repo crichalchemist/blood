@@ -72,3 +72,32 @@ test "a normal bare x86_64 build materializes global consts into the linked imag
         assert found
     }
 }
+
+test "a normal bare x86_64 build compiles owned Vec/str type-layout glue and links cleanly" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-bp-bare-x64-glue")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved.clone()) }
+        let saved_env = bp_save_env(["BLOOD_DEV_BACKEND", "BLOOD_BARE_LINKER_SCRIPT"])
+        defer { bp_restore_env(saved_env) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let out = "$dir/out/kernel.elf"
+        let linker = "$dir/linker.ld"
+        bp_write("$root/package.blood", "Package {\n  name: \"app\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"_start\", \"kernel_entry\"]\n    common: Link { c_sources: [\"src/start.s\"] }\n  } }\n}\n")?
+        bp_write("$root/main.blood", "namespace app;\nfn apply(f: u64 -> u64, x: u64) -> u64 { f(x) }\n@export(\"kernel_entry\") pub fn kernel_entry(entry_rsp: u64) {\n    let _ = apply({ x => x + entry_rsp }, 1u64)\n}\n")?
+        bp_write("$root/src/start.s", ".text\n.globl _start\n.type _start,@function\n_start:\n    xorl %edi, %edi\n    call kernel_entry\n    hlt\n.size _start, .-_start\n")?
+        bp_write(linker, "OUTPUT_FORMAT(\"elf64-x86-64\")\nENTRY(_start)\nSECTIONS {\n  . = 0xffffffff80000000;\n  .text : { *(.text*) }\n  .rodata : { *(.rodata*) }\n  .data : { *(.data*) }\n  .bss : { *(.bss*) COMMON }\n  . = ALIGN(16);\n  __blood_bare_heap_start = .;\n  . += 65536;\n  __blood_bare_heap_end = .;\n  /DISCARD/ : { *(.comment*) *(.note*) }\n}\n")?
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "")
+        blood.drive_core.host_setenv("BLOOD_BARE_LINKER_SCRIPT", linker)
+        let cmd = Command.Build { entry: "app.kernel_entry", out: out.clone(), target: "x86_64-unknown-none" }
+        assert qv2_native(cmd.clone(), "x86_64-unknown-none")
+        assert bp_build(db, root, cmd)? == 0
+        let bytes = std.sys.Fs.read(out)?
+        let .Some(file) = binfmt.parse_elf64(bytes.view_of()) else { assert false; return }
+        assert file.ehdr.e_type == binfmt.ET_EXEC
+        assert file.ehdr.e_machine == binfmt.EM_X86_64
+        assert binfmt.elf64_find_symbol(bytes.view_of(), file, "kernel_entry") is .Some(_)
+    }
+}
