@@ -433,3 +433,23 @@ test "locked discovery keys ffi-symbols on the supplied image and skips caching 
         assert std.sys.Fs.exists(sym2)?
     }
 }
+
+test "Ffi.none links native sources and callbacks only on freestanding targets, leaving hosted tests clean" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "blood-ffi-none")?
+        defer { std.os.remove_all(root) ?? () }
+        let d = system_disk()
+        let app = "$root/kernel"
+        std.sys.Fs.make_dir_all("$app/shim")?
+        pkg_test_put(mut d, "$app/package.blood", "Package {\n  name: \"kernel\"\n  src: \".\"\n  entry: \"kernel.main\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"kernel_entry\"]\n    none: Link { c_sources: [\"shim/start.s\"] }\n  } }\n}\n")?
+        pkg_test_put(mut d, "$app/shim/start.s", ".text\n.global _start\n_start:\n  ret\n")?
+        pkg_test_put(mut d, "$app/main.blood", "namespace kernel\n@export(\"kernel_entry\") pub fn kernel_entry() {}\npub fn main() {}\n")?
+
+        let bare = pkg_native_link(mut d, app, "main.blood", "x86_64-unknown-none")?
+        assert bare.c_sources.len() == 1 && bare.c_sources[0].ends_with("shim/start.s")
+        assert bare.native_callbacks == ["kernel_entry"]
+
+        let linux = pkg_native_link(mut d, app, "main.blood", "x86_64-unknown-linux-gnu")?
+        assert linux.c_sources.len() == 0 && linux.native_callbacks.len() == 0
+    }
+}

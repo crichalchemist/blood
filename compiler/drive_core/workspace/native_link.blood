@@ -305,11 +305,12 @@ priv fn FfiSpec.os_section(ffi: FfiSpec, os: compiler.TargetOsKind) -> Option<vi
         .Linux => .Some(ffi.linux)
         .MacOs => .Some(ffi.macos)
         .Windows => .Some(ffi.windows)
+        .Unknown => .Some(ffi.none)
         .Ios | .IosSimulator | .MacCatalyst
         | .Tvos | .TvosSimulator
         | .VisionOs | .VisionOsSimulator
         | .WatchOs | .WatchOsSimulator
-        | .Android | .Wasi | .Unknown => .None
+        | .Android | .Wasi => .None
     }
 }
 
