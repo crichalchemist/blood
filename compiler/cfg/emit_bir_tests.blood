@@ -4349,7 +4349,7 @@ test "volatile_load_at and volatile_store_at write one BirOp of the value's exac
     }
 }
 
-test "write_intrinsic lowers all 16 x86-64 system intrinsics to BirOp.X64System" {
+test "write_intrinsic lowers all 21 x86-64 system intrinsics to BirOp.X64System" {
     let fx = writer_fixture()
     let u64_ty = fx.env.module.types.len().to_u32()
     fx.env.module.types.push(.Scalar { scalar: .U64 })
@@ -4369,12 +4369,27 @@ test "write_intrinsic lowers all 16 x86-64 system intrinsics to BirOp.X64System"
         (blood.intrinsics.IntrinsicId.X64Cli, compiler.X64SystemOp.Cli),
         (.X64Sti, .Sti), (.X64Hlt, .Hlt), (.X64Ud2, .Ud2), (.X64ClearFsGs, .ClearFsGs),
         (.X64ReadCr0, .ReadCr0), (.X64ReadCr2, .ReadCr2), (.X64ReadCr3, .ReadCr3), (.X64ReadCr4, .ReadCr4),
+        (.X64Swapgs, .Swapgs),
     ] {
         let out: Vec<compiler.BirInst> = []
         write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: no_args, type_args: no_targs, regs, origin: orig }, row, mut memo, mut out)?
         assert out.len() == 1 && out[0].origin == orig
         assert out[0].op is .X64System { dst: 4, op, a: .None, b: .None } && op == want
     }
+    for (row, want) in [
+        (blood.intrinsics.IntrinsicId.X64WriteCr3, compiler.X64SystemOp.WriteCr3),
+        (.X64Invlpg, .Invlpg),
+    ] {
+        let out_u64: Vec<compiler.BirInst> = []
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: [.Temp { temp: blood.Ordinal.of(0) }], type_args: no_targs, regs, origin: orig }, row, mut memo, mut out_u64)?
+        assert out_u64.len() == 1 && out_u64[0].op is .X64System { dst: 4, op, a: .Some(0), b: .None } && op == want
+    }
+    let out_rdmsr: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: [.Temp { temp: blood.Ordinal.of(1) }], type_args: no_targs, regs, origin: orig }, .X64Rdmsr, mut memo, mut out_rdmsr)?
+    assert out_rdmsr.len() == 1 && out_rdmsr[0].op is .X64System { dst: 4, op: .Rdmsr, a: .Some(1), b: .None }
+    let out_wrmsr: Vec<compiler.BirInst> = []
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 4, args: [.Temp { temp: blood.Ordinal.of(1) }, .Temp { temp: blood.Ordinal.of(0) }], type_args: no_targs, regs, origin: orig }, .X64Wrmsr, mut memo, mut out_wrmsr)?
+    assert out_wrmsr.len() == 1 && out_wrmsr[0].op is .X64System { dst: 4, op: .Wrmsr, a: .Some(1), b: .Some(0) }
     let out1: Vec<compiler.BirInst> = []
     write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 5, args: [.Temp { temp: blood.Ordinal.of(2) }], type_args: no_targs, regs, origin: orig }, .X64InU8, mut memo, mut out1)?
     assert out1.len() == 1 && out1[0].op is .X64System { dst: 5, op: .InU8, a: .Some(2), b: .None }

@@ -699,8 +699,24 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
             let want_dst = if sys is .InU8 { compiler.BirScalar.U8 } else { compiler.BirScalar.U64 }
             req_rule(reg_scalar(m, regs, dst, want_dst, .LoadType)?, .LoadType)?
             match sys {
-                .Cli | .Sti | .Hlt | .Ud2 | .ClearFsGs | .ReadCr0 | .ReadCr2 | .ReadCr3 | .ReadCr4 => {
+                .Cli | .Sti | .Hlt | .Ud2 | .ClearFsGs | .ReadCr0 | .ReadCr2 | .ReadCr3 | .ReadCr4 | .Swapgs => {
                     req_rule(a is .None && b is .None, .LoadType)?
+                }
+                .WriteCr3 | .Invlpg => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(b is .None, .LoadType)?
+                    req_rule(reg_scalar(m, regs, ar, .U64, .LoadType)?, .LoadType)?
+                }
+                .Rdmsr => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(b is .None, .LoadType)?
+                    req_rule(reg_scalar(m, regs, ar, .U32, .LoadType)?, .LoadType)?
+                }
+                .Wrmsr => {
+                    let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }
+                    let .Some(br) = b else { fail compiler.InvalidBir { rule: .LoadType } }
+                    req_rule(reg_scalar(m, regs, ar, .U32, .LoadType)?, .LoadType)?
+                    req_rule(reg_scalar(m, regs, br, .U64, .LoadType)?, .LoadType)?
                 }
                 .Lgdt | .Lidt => {
                     let .Some(ar) = a else { fail compiler.InvalidBir { rule: .LoadType } }

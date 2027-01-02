@@ -448,6 +448,7 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
         .CellLoadAt | .CellStoreAt | .VolatileLoadAt | .VolatileStoreAt
         | .X64Cli | .X64Sti | .X64Hlt | .X64Ud2 | .X64ReadCr0 | .X64ReadCr2 | .X64ReadCr3 | .X64ReadCr4
         | .X64ClearFsGs | .X64Lgdt | .X64Lidt | .X64Ltr | .X64InU8 | .X64OutU8 | .X64CpuidEaxEbx | .X64CpuidEcxEdx
+        | .X64WriteCr3 | .X64Invlpg | .X64Rdmsr | .X64Wrmsr | .X64Swapgs
         | .RtAlloc | .RtFree
         | .RtFreeGuarded | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtLoadU64 | .RtLoadU8 | .RtStoreU64 | .RtStoreU8 | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStrFromParts

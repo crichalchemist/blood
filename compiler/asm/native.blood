@@ -936,6 +936,46 @@ priv fn NativeCode.x64_system(
             add_ri(mut c.x, .Rsp, 16i32)
             c.put(b, dst, .Acc)?
         }
+        .WriteCr3 => {
+            let .Some(val_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Acc, val_r)?
+            mov_cr_r(mut c.x, 3u8, .Rax)
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .Invlpg => {
+            let .Some(vaddr_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Acc, vaddr_r)?
+            invlpg_mem(mut c.x, mem_operand(.Rax, 0))
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .Rdmsr => {
+            let .Some(msr_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .A3, msr_r)?
+            rdmsr(mut c.x)
+            shift_imm(mut c.x, .Shl, .Rdx, 32u8)
+            or_rr(mut c.x, .Rax, .Rdx)
+            c.put(b, dst, .Acc)?
+        }
+        .Wrmsr => {
+            let .Some(msr_r) = a else { fail .Inst(.MissingX64SystemOperand) }
+            let .Some(val_r) = b_op else { fail .Inst(.MissingX64SystemOperand) }
+            c.get(b, .Tmp, msr_r)?
+            c.get(b, .Ptr, val_r)?
+            c.mov(.A3, .Tmp)
+            c.mov(.Acc, .Ptr)
+            c.mov(.A2, .Ptr)
+            shift_imm(mut c.x, .Shr, .Rdx, 32u8)
+            wrmsr(mut c.x)
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
+        .Swapgs => {
+            swapgs(mut c.x)
+            c.imm(.Acc, 0)
+            c.put(b, dst, .Acc)?
+        }
     }
 }
 

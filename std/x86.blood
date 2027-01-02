@@ -2,8 +2,8 @@
 ///
 /// Every wrapper requires `std.Unsafe` and lowers only on the direct bare-x64
 /// backend (`x86_64-unknown-none`, `KernelFrameMode.BareNoRedZone`); hosted
-/// native, ARM64, and LLVM lanes fail closed. Control-register access is
-/// strictly read-only (`read_cr0`/`2`/`3`/`4`): no write-CR intrinsic exists.
+/// native, ARM64, and LLVM lanes fail closed. Control-register writes are
+/// restricted strictly to `write_cr3`; `CR0`/`CR2`/`CR4` remain read-only.
 namespace std.x86
 
 priv fn x64_cli() -> u64 = @intrinsic("x64_cli")
@@ -15,6 +15,11 @@ priv fn x64_read_cr0() -> u64 = @intrinsic("x64_read_cr0")
 priv fn x64_read_cr2() -> u64 = @intrinsic("x64_read_cr2")
 priv fn x64_read_cr3() -> u64 = @intrinsic("x64_read_cr3")
 priv fn x64_read_cr4() -> u64 = @intrinsic("x64_read_cr4")
+priv fn x64_write_cr3(val: u64) -> u64 = @intrinsic("x64_write_cr3")
+priv fn x64_invlpg(vaddr: u64) -> u64 = @intrinsic("x64_invlpg")
+priv fn x64_rdmsr(msr: u32) -> u64 = @intrinsic("x64_rdmsr")
+priv fn x64_wrmsr(msr: u32, val: u64) -> u64 = @intrinsic("x64_wrmsr")
+priv fn x64_swapgs() -> u64 = @intrinsic("x64_swapgs")
 priv fn x64_lgdt(base: u64, limit: u16) -> u64 = @intrinsic("x64_lgdt")
 priv fn x64_lidt(base: u64, limit: u16) -> u64 = @intrinsic("x64_lidt")
 priv fn x64_ltr(sel: u16) -> u64 = @intrinsic("x64_ltr")
@@ -33,6 +38,11 @@ pub fn read_cr0() -> u64 needs { std.Unsafe } { x64_read_cr0() }
 pub fn read_cr2() -> u64 needs { std.Unsafe } { x64_read_cr2() }
 pub fn read_cr3() -> u64 needs { std.Unsafe } { x64_read_cr3() }
 pub fn read_cr4() -> u64 needs { std.Unsafe } { x64_read_cr4() }
+pub fn write_cr3(val: u64) needs { std.Unsafe } { let _ = x64_write_cr3(val) }
+pub fn invlpg(vaddr: u64) needs { std.Unsafe } { let _ = x64_invlpg(vaddr) }
+pub fn rdmsr(msr: u32) -> u64 needs { std.Unsafe } { x64_rdmsr(msr) }
+pub fn wrmsr(msr: u32, val: u64) needs { std.Unsafe } { let _ = x64_wrmsr(msr, val) }
+pub fn swapgs() needs { std.Unsafe } { let _ = x64_swapgs() }
 
 pub fn lgdt(base: u64, limit: u16) needs { std.Unsafe } { let _ = x64_lgdt(base, limit) }
 pub fn lidt(base: u64, limit: u16) needs { std.Unsafe } { let _ = x64_lidt(base, limit) }

@@ -4,28 +4,30 @@ namespace compiler
 
 test "LLVM backend refuses BirOp.X64System on hosted and bare x86-64 targets" {
     for target in ["x86_64-unknown-linux-gnu", "x86_64-unknown-none"] {
-        let m = empty_module()
-        m.types = [ty_scalar(.U64)]
-        m.refs = [tcallee(9001)]
-        let f = ir_probe_fn(0, [], [], 0, [0], [
-            ir_probe_inst(BirOp.X64System { dst: 0, op: .Cli, a: .None, b: .None }),
-        ], 0)
-        let no_rc = RcFlags { borrowed: false, needs_zero: false }
-        let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
-        f.counted = .Some(FnOwnership {
-            regs: [no_rc], slots: [],
-            blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: [no_io] }],
-        })
-        m.functions.push(BirFunctionEntry { def: 0, function: f })
-        let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
-        let unit = ir_probe_unit(w, []) catch { _ => { assert false; return } }
-        let err = try {
-            let _ = emit_fn_unit(unit)?
-            ""
-        } catch {
-            BodyGap { reason } => reason
-            _ => ""
+        for op in [X64SystemOp.Cli, .WriteCr3, .Invlpg, .Rdmsr, .Wrmsr, .Swapgs] {
+            let m = empty_module()
+            m.types = [ty_scalar(.U64)]
+            m.refs = [tcallee(9001)]
+            let f = ir_probe_fn(0, [], [], 0, [0], [
+                ir_probe_inst(BirOp.X64System { dst: 0, op, a: .None, b: .None }),
+            ], 0)
+            let no_rc = RcFlags { borrowed: false, needs_zero: false }
+            let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+            f.counted = .Some(FnOwnership {
+                regs: [no_rc], slots: [],
+                blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: [no_io] }],
+            })
+            m.functions.push(BirFunctionEntry { def: 0, function: f })
+            let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
+            let unit = ir_probe_unit(w, []) catch { _ => { assert false; return } }
+            let err = try {
+                let _ = emit_fn_unit(unit)?
+                ""
+            } catch {
+                BodyGap { reason } => reason
+                _ => ""
+            }
+            assert err.contains("requires direct bare-x64 backend")
         }
-        assert err.contains("requires direct bare-x64 backend")
     }
 }

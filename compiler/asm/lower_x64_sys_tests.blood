@@ -44,10 +44,35 @@ priv fn xs_lower_one(op: X64SystemOp) -> ObjImage fails { NativeGap } {
     let reg_types: Vec<u32> = []
     let ret_reg: u32 = 0
     match op {
-        .Cli | .Sti | .Hlt | .Ud2 | .ClearFsGs | .ReadCr0 | .ReadCr2 | .ReadCr3 | .ReadCr4 => {
+        .Cli | .Sti | .Hlt | .Ud2 | .ClearFsGs | .ReadCr0 | .ReadCr2 | .ReadCr3 | .ReadCr4 | .Swapgs => {
             reg_types = [1]
             insts = [kf_inst(BirOp.X64System { dst: 0, op, a: .None, b: .None })]
             ret_reg = 0
+        }
+        .WriteCr3 | .Invlpg => {
+            reg_types = [1, 1]
+            insts = [
+                kf_const(0, BirScalar.U64, 0x0000_0000_0020_0000u64),
+                kf_inst(BirOp.X64System { dst: 1, op, a: .Some(0), b: .None }),
+            ]
+            ret_reg = 1
+        }
+        .Rdmsr => {
+            reg_types = [2, 1]
+            insts = [
+                kf_const(0, BirScalar.U32, 0xC000_0101u64),
+                kf_inst(BirOp.X64System { dst: 1, op, a: .Some(0), b: .None }),
+            ]
+            ret_reg = 1
+        }
+        .Wrmsr => {
+            reg_types = [2, 1, 1]
+            insts = [
+                kf_const(0, BirScalar.U32, 0xC000_0101u64),
+                kf_const(1, BirScalar.U64, 0xffff_ffff_8000_4000u64),
+                kf_inst(BirOp.X64System { dst: 2, op, a: .Some(0), b: .Some(1) }),
+            ]
+            ret_reg = 2
         }
         .Ltr => {
             reg_types = [3, 1]
@@ -120,15 +145,48 @@ test "bare x64 system intrinsics lower to exact bytes" {
         (.OutU8, [0xEE]),
         (.CpuidEaxEbx, [0x0F, 0xA2]),
         (.CpuidEcxEdx, [0x0F, 0xA2]),
+        (.WriteCr3, [0x0F, 0x22, 0xD8]),
+        (.Invlpg, [0x0F, 0x01, 0x38]),
+        (.Rdmsr, [0x0F, 0x32]),
+        (.Wrmsr, [0x0F, 0x30]),
+        (.Swapgs, [0x0F, 0x01, 0xF8]),
     ]
     for (op, needle) in cases {
         let img = xs_lower_one(op) catch { _ => { assert false; return } }
         let code = img.text.view_of()
         assert xs_has_bytes(code, needle.view_of())
-        assert !xs_has_bytes(code, [0x0Fu8, 0x22u8])
+        // 0F 22 (MOV CRn, r64) is permitted strictly for WriteCr3 (never CR0/CR2/CR4).
+        if !(op is .WriteCr3) {
+            assert !xs_has_bytes(code, [0x0Fu8, 0x22u8])
+        }
         assert !kf_has_sse(code)
         assert !kf_has_negative_rsp(code)
     }
+}
+
+test "bare x64 rdmsr and wrmsr preserve live local slots and use no red zone" {
+    let m = xs_base()
+    let b0 = kf_block(0, [
+        kf_const(0, BirScalar.U64, 0x1122_3344_5566_7788u64),
+        kf_store(0, 0),
+        kf_load(1, 0),
+        kf_const(2, BirScalar.U32, 0xC000_0101u64),
+        kf_inst(BirOp.X64System { dst: 3, op: .Wrmsr, a: .Some(2), b: .Some(1) }),
+        kf_inst(BirOp.X64System { dst: 4, op: .Rdmsr, a: .Some(2), b: .None }),
+        kf_load(5, 0),
+        kf_inst(BirOp.Binary { dst: 6, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 4, rhs: 5 }),
+    ], BirTerminator.Return { value: 6, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("msr_live_local"), [], 1, [kf_slot(0, "hot", 1, BirSlotKind.Local)], [1, 1, 2, 1, 1, 1, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = kf_wire(move m)
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "msr_live_local" }]
+    let img = lower_kernel_x64(w.module, [0u32], syms, Option<NativeProgram>.None, LlvmTarget.X86_64None, KernelFrameMode.BareNoRedZone) catch { _ => { assert false; return } }
+    let code = img.text.view_of()
+    assert xs_has_bytes(code, [0x0Fu8, 0x30u8])
+    assert xs_has_bytes(code, [0x0Fu8, 0x32u8])
+    assert !xs_has_bytes(code, [0x0Fu8, 0x22u8])
+    assert !kf_has_sse(code)
+    assert !kf_has_negative_rsp(code)
 }
 
 test "bare x64 cpuid preserves a live RBX and uses no red zone" {

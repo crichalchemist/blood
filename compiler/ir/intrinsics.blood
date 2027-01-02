@@ -303,6 +303,11 @@ pub enum IntrinsicId {
     X64OutU8,
     X64CpuidEaxEbx,
     X64CpuidEcxEdx,
+    X64WriteCr3,
+    X64Invlpg,
+    X64Rdmsr,
+    X64Wrmsr,
+    X64Swapgs,
 }
 
 pub struct Row {
@@ -608,8 +613,13 @@ priv const ROW_X64_IN_U8: Row = Row { id: .X64InU8, total: true, deterministic: 
 priv const ROW_X64_OUT_U8: Row = Row { id: .X64OutU8, total: true, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 16 }, .Word { bits: 8 }], ret: .Word { bits: 64 } }
 priv const ROW_X64_CPUID_EAX_EBX: Row = Row { id: .X64CpuidEaxEbx, total: true, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Word { bits: 32 }], ret: .Word { bits: 64 } }
 priv const ROW_X64_CPUID_ECX_EDX: Row = Row { id: .X64CpuidEcxEdx, total: true, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Word { bits: 32 }], ret: .Word { bits: 64 } }
+priv const ROW_X64_WRITE_CR3: Row = Row { id: .X64WriteCr3, total: true, deterministic: false, result: .Absent, args: [.AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 64 }], ret: .Word { bits: 64 } }
+priv const ROW_X64_INVLPG: Row = Row { id: .X64Invlpg, total: true, deterministic: false, result: .Absent, args: [.AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 64 }], ret: .Word { bits: 64 } }
+priv const ROW_X64_RDMSR: Row = Row { id: .X64Rdmsr, total: true, deterministic: false, result: .Absent, args: [.AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }], ret: .Word { bits: 64 } }
+priv const ROW_X64_WRMSR: Row = Row { id: .X64Wrmsr, total: true, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Word { bits: 64 }], ret: .Word { bits: 64 } }
+priv const ROW_X64_SWAPGS: Row = Row { id: .X64Swapgs, total: true, deterministic: false, result: .Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: .Word { bits: 64 } }
 
-pub const ROWS: [Row; 198] = [
+pub const ROWS: [Row; 203] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -654,6 +664,7 @@ pub const ROWS: [Row; 198] = [
     ROW_X64_READ_CR0, ROW_X64_READ_CR2, ROW_X64_READ_CR3, ROW_X64_READ_CR4,
     ROW_X64_CLEAR_FS_GS, ROW_X64_LGDT, ROW_X64_LIDT, ROW_X64_LTR,
     ROW_X64_IN_U8, ROW_X64_OUT_U8, ROW_X64_CPUID_EAX_EBX, ROW_X64_CPUID_ECX_EDX,
+    ROW_X64_WRITE_CR3, ROW_X64_INVLPG, ROW_X64_RDMSR, ROW_X64_WRMSR, ROW_X64_SWAPGS,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -671,11 +682,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 198] = {
-    let out: [u64; 198] = [0; 198]
+priv const ROW_META: [u64; 203] = {
+    let out: [u64; 203] = [0; 203]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..198 {
+    for k in 0..203 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -705,8 +716,8 @@ priv const ROW_META: [u64; 198] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 198] = {
-    let out: [IntrinsicId; 198] = [.SizeOf; 198]
+priv const ROW_IDS: [IntrinsicId; 203] = {
+    let out: [IntrinsicId; 203] = [.SizeOf; 203]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -807,6 +818,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         .X64ReadCr0 => ROW_X64_READ_CR0, .X64ReadCr2 => ROW_X64_READ_CR2, .X64ReadCr3 => ROW_X64_READ_CR3, .X64ReadCr4 => ROW_X64_READ_CR4,
         .X64ClearFsGs => ROW_X64_CLEAR_FS_GS, .X64Lgdt => ROW_X64_LGDT, .X64Lidt => ROW_X64_LIDT, .X64Ltr => ROW_X64_LTR,
         .X64InU8 => ROW_X64_IN_U8, .X64OutU8 => ROW_X64_OUT_U8, .X64CpuidEaxEbx => ROW_X64_CPUID_EAX_EBX, .X64CpuidEcxEdx => ROW_X64_CPUID_ECX_EDX,
+        .X64WriteCr3 => ROW_X64_WRITE_CR3, .X64Invlpg => ROW_X64_INVLPG, .X64Rdmsr => ROW_X64_RDMSR, .X64Wrmsr => ROW_X64_WRMSR, .X64Swapgs => ROW_X64_SWAPGS,
     }
 }
 
@@ -892,7 +904,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "slice_sub" => Option.Some(IntrinsicId.SliceSub), "str_slice" => Option.Some(IntrinsicId.StrSlice),
             "offset_of" => .Some(.OffsetOf), "site_here" => .Some(.SiteHere),
             "fork_open" => .Some(.ForkOpen), "fork_seal" => .Some(.ForkSeal),
-            "x64_in_u8" => .Some(.X64InU8),
+            "x64_in_u8" => .Some(.X64InU8), "x64_rdmsr" => .Some(.X64Rdmsr), "x64_wrmsr" => .Some(.X64Wrmsr),
             _ => Option.None
         },
         10 => match text {
@@ -901,7 +913,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "slice_swap" => Option.Some(IntrinsicId.SliceSwap), "str_concat" => Option.Some(IntrinsicId.StrConcat),
             "swap_bytes" => Option.Some(IntrinsicId.SwapBytes), "test_check" => Option.Some(IntrinsicId.TestCheck),
             "type_id_lo" => Option.Some(IntrinsicId.TypeIdLo), "type_id_hi" => Option.Some(IntrinsicId.TypeIdHi),
-            "x64_out_u8" => .Some(.X64OutU8),
+            "x64_out_u8" => .Some(.X64OutU8), "x64_invlpg" => .Some(.X64Invlpg), "x64_swapgs" => .Some(.X64Swapgs),
             _ => Option.None
         },
         11 => match text {
@@ -938,7 +950,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "leading_zeros" => Option.Some(IntrinsicId.LeadingZeros), "simd_movemask" => Option.Some(IntrinsicId.SimdMovemask), "simd_popcount" => Option.Some(IntrinsicId.SimdPopcount), "simd_to_array" => Option.Some(IntrinsicId.SimdToArray),
             "simd_compress" => Option.Some(IntrinsicId.SimdCompress), "simd_widen_u8" => Option.Some(IntrinsicId.SimdWidenU8), "simd_widen_i8" => Option.Some(IntrinsicId.SimdWidenI8),
             "compress_bits" => .Some(.CompressBits), "str_from_char" => Option.Some(IntrinsicId.StrFromChar),
-            "fork_drop_box" => .Some(.ForkDropBox),
+            "fork_drop_box" => .Some(.ForkDropBox), "x64_write_cr3" => .Some(.X64WriteCr3),
             _ => Option.None
         },
         14 => match text {

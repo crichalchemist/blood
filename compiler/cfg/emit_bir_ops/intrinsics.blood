@@ -89,6 +89,7 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | .VolatileLoadAt | .VolatileStoreAt
         | .X64Cli | .X64Sti | .X64Hlt | .X64Ud2 | .X64ReadCr0 | .X64ReadCr2 | .X64ReadCr3 | .X64ReadCr4
         | .X64ClearFsGs | .X64Lgdt | .X64Lidt | .X64Ltr | .X64InU8 | .X64OutU8 | .X64CpuidEaxEbx | .X64CpuidEcxEdx
+        | .X64WriteCr3 | .X64Invlpg | .X64Rdmsr | .X64Wrmsr | .X64Swapgs
         | .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox => .Rt
         blood.intrinsics.IntrinsicId.AtomicAddr | blood.intrinsics.IntrinsicId.AtomicCompareExchange
         | blood.intrinsics.IntrinsicId.AtomicCompareExchangeAt
@@ -829,6 +830,11 @@ priv fn write_rt_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicId,
         .X64OutU8 => .X64System { dst, op: .OutU8, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
         .X64CpuidEaxEbx => .X64System { dst, op: .CpuidEaxEbx, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
         .X64CpuidEcxEdx => .X64System { dst, op: .CpuidEcxEdx, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
+        .X64WriteCr3 => .X64System { dst, op: .WriteCr3, a: .Some(write_arg(ctx.args[0])?), b: .None }
+        .X64Invlpg => .X64System { dst, op: .Invlpg, a: .Some(write_arg(ctx.args[0])?), b: .None }
+        .X64Rdmsr => .X64System { dst, op: .Rdmsr, a: .Some(write_arg(ctx.args[0])?), b: .None }
+        .X64Wrmsr => .X64System { dst, op: .Wrmsr, a: .Some(write_arg(ctx.args[0])?), b: .Some(write_arg(ctx.args[1])?) }
+        .X64Swapgs => .X64System { dst, op: .Swapgs, a: .None, b: .None }
         _ => fail WriteGap.Shape
     }
     out.push(write_inst(move one, Option.None, origin))
