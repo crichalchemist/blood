@@ -52,7 +52,7 @@ struct NativeSig {
     caller: Option<(NativeLoc, NativeLoc)> = .None
     overflow: bool = false
 }
-priv fn NativeSig.gprs(p: NativeSig) -> u64 { if p.on is .X86_64Linux { 6 } else { 8 } }
+priv fn NativeSig.gprs(p: NativeSig) -> u64 { if p.on is .X86_64Linux || p.on is .X86_64None { 6 } else { 8 } }
 fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
     let .Some(at) = align_up(p.stack, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
     let .Some(sz) = align_up(size, align) else { p.overflow = true; p.stack = 0u64; return 0u64 }
@@ -63,7 +63,7 @@ fn NativeSig.spill(mut p: NativeSig, size: u64, align: u64) -> u64 {
 fn NativeSig.lane(mut p: NativeSig, fp: bool, size: u64) -> NativeLoc {
     if fp && p.fp < 8 { p.fp += 1; return .Fp(p.fp - 1) }
     if !fp && p.gp < p.gprs() { p.gp += 1; return .Gp(p.gp - 1) }
-    let width = if p.on is .Aarch64MacOs || (p.on is .X86_64Linux && size > 8) { size } else { 8u64 }
+    let width = if p.on is .Aarch64MacOs || ((p.on is .X86_64Linux || p.on is .X86_64None) && size > 8) { size } else { 8u64 }
     .Stack(p.spill(width, width))
 }
 
@@ -147,7 +147,7 @@ fn NativeSig.place(mut p: NativeSig, mut arg: NativeArg, whole: bool) {
     let width = if n == 1 && s.size < 8 && !s.is_words { s.size } else { 8u64 }
     for k in 0..n {
         // On x86-64 fastcc LLVM widens `<2 x float>` to `v4f32` (16-byte, 16-aligned stack slot on spill).
-        let slot = if p.on is .X86_64Linux && (s.fp_pair & (1u64 << k.to_u32())) != 0 { 16u64 } else { width }
+        let slot = if (p.on is .X86_64Linux || p.on is .X86_64None) && (s.fp_pair & (1u64 << k.to_u32())) != 0 { 16u64 } else { width }
         arg.lanes.push(p.lane(s.floating(k), slot))
     }
 }

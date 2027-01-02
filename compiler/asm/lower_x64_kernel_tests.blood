@@ -188,3 +188,25 @@ test "x86_64-none lowers with no red zone and rejects vector types" {
     let .Err(wrong_arch) = (try lower_kernel_x64(arm.module, [0u32], [], .None, .Aarch64MacOs, .BareNoRedZone)) else { assert false; return }
     assert wrong_arch is .Target(.LinuxX64Only)
 }
+
+test "x86_64-none uses 6 SysV GP registers and spills args 6..7 identically to x86_64-linux" {
+    let m = kf_base()
+    let params: Vec<BirParam> = []
+    let slots: Vec<BirSlot> = []
+    for i in 0u32..8u32 {
+        params.push(BirParam { name: "p", slot: i, ty: 1, convention: ParamConvention.Read })
+        slots.push(kf_slot(i, "p", 1, BirSlotKind.ParamValue))
+    }
+    let b0 = kf_block(0, [
+        kf_load(0, 6),
+        kf_load(1, 7),
+        kf_inst(BirOp.Binary { dst: 2, operand_ty: 1, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+    ], BirTerminator.Return { value: 2, origin: Option<u32>.None })
+    let f = kf_fn(0, Option.Some("eight_args"), move params, 1, move slots, [1, 1, 1], [b0])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let wire = kf_wire(move m)
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "eight_args" }]
+    let linux_img = lower_kernel_x64(wire.module.clone(), [0u32], syms.clone(), .None, .X86_64Linux, .Hosted)?
+    let bare_img = lower_kernel_x64(wire.module, [0u32], syms, .None, .X86_64None, .BareNoRedZone)?
+    assert linux_img.text.view_of().eq(bare_img.text.view_of())
+}
